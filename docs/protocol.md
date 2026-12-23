@@ -2,9 +2,9 @@
 
 TCP/IPv4. Frame gồm 4 byte unsigned big-endian (độ dài body theo byte, không tính header), tiếp theo là JSON UTF-8. Body từ 1 đến 65.536 byte. Không có newline hoặc NUL kết thúc frame.
 
-Phần socket, framing và xử lý giao thức ứng dụng phải viết bằng C ở cả client và server. GUI dùng PyQt5 và gọi module C qua `build/libauction_client.so` (`src/client_bridge.h`, ctypes trong `gui/bridge.py`); không dùng `QTcpSocket` hay socket Python thay lớp socket C. Test harness Python dùng socket thô chỉ là công cụ kiểm thử.
+Phần socket, framing và xử lý giao thức ứng dụng phải viết bằng C ở cả client và server. GUI dùng PyQt5 và gọi module C qua `build/libauction_client.so` (`src/client.h`, ctypes trong `gui/bridge.py`); không dùng `QTcpSocket` hay socket Python thay lớp socket C. Test harness Python dùng socket thô chỉ là công cụ kiểm thử.
 
-Mỗi kết nối mang nhiều request. Header/body có thể bị chia hoặc gộp bởi TCP. Response trả theo thứ tự request trên cùng kết nối; event thành viên và đấu giá có thể xen giữa các response. Client phân biệt `event` với response và đối chiếu `request_id`. Khi có auth đang chờ worker, server tạm dừng đọc/xử lý request tiếp theo của kết nối đó, giữ phần frame đã nhận trong buffer hữu hạn.
+Mỗi kết nối mang nhiều request. Header/body có thể bị chia hoặc gộp bởi TCP. Response trả theo thứ tự request trên cùng kết nối; event thành viên và đấu giá có thể xen giữa các response. Client phân biệt `event` với response và đối chiếu `request_id`.
 
 ## Request hiện có
 
@@ -35,7 +35,7 @@ Mỗi kết nối mang nhiều request. Header/body có thể bị chia hoặc g
 | `UNKNOWN_COMMAND` | Lệnh chưa hỗ trợ; giữ kết nối và trả ID. |
 | `INVALID_FRAME_SIZE` | Độ dài 0 hoặc >65.536; cố gửi lỗi rồi đóng kết nối. ID null. |
 | `RESPONSE_TOO_LARGE` | Response vượt giới hạn frame; giữ kết nối, giữ ID nếu có. |
-| `INTERNAL_ERROR` | Không khởi tạo được parser. ID null. |
+| `INTERNAL_ERROR` | Không băm được mật khẩu; giữ kết nối. |
 
 Client phải xử lý được ID null. Khi mất kết nối, kết quả request đang chờ là chưa biết; các phase sau cần chính sách chống trùng trước khi tự retry thao tác thay đổi dữ liệu.
 
@@ -58,7 +58,7 @@ Các lệnh bên dưới dùng cùng envelope `type/request_id/payload` của PI
 | LOGOUT | `{}` | `{}`; rời phòng và giải phóng phiên, giữ TCP. |
 | PASSWORD_CHANGE | `old_password`, `new_password` | `{}`; giữ phiên hiện tại. |
 
-Username 3–32 byte, chỉ `[a-z0-9_]`, phân biệt hoa thường (chữ hoa không hợp lệ). Mật khẩu 8–128 byte UTF-8; không cho NUL/ký tự điều khiển. Lưu chuỗi Argon2id gồm salt/tham số, không trả hash về client. Một tài khoản chỉ có một kết nối đăng nhập. Auth dùng một worker và tối đa 16 job chưa thu kết quả; đầy trả SERVER_BUSY. Hash/xác minh không giữ khóa DB; event loop kiểm tra lại phiên và hash hiện hành trước khi chấp nhận đăng nhập.
+Username 3–32 byte, chỉ `[a-z0-9_]`, phân biệt hoa thường (chữ hoa không hợp lệ). Mật khẩu 8–128 byte UTF-8; không cho NUL/ký tự điều khiển. Lưu chuỗi Argon2id gồm salt/tham số, không trả hash về client. Một tài khoản chỉ có một kết nối đăng nhập. Băm và xác minh Argon2id chạy ngay trong vòng lặp của server, nên REGISTER, LOGIN, PASSWORD_CHANGE làm server dừng khoảng 0,1 giây.
 
 ## Lệnh phòng đã hỗ trợ
 
@@ -98,14 +98,14 @@ ROOM_JOIN trả snapshot với version mới; MEMBER_JOINED chỉ gửi cho nh�
 {"event":"MEMBER_JOINED","room_id":1,"version":5,"user_id":2,"username":"guest"}
 ```
 
-`members` là mảng `{user_id, username}`. Event không có request_id. Đóng socket khi đang auth hủy việc áp dụng kết quả vào phiên cũ; thao tác chưa nhận response không có bảo đảm thành công hay thất bại, không tự retry lệnh thay đổi dữ liệu.
+`members` là mảng `{user_id, username}`. Event không có request_id. Thao tác chưa nhận response không có bảo đảm thành công hay thất bại, không tự retry lệnh thay đổi dữ liệu.
 
 ## Mã lỗi nghiệp vụ
 
 - AUTH_REQUIRED, ALREADY_AUTHENTICATED, INVALID_CREDENTIALS, USERNAME_TAKEN, ALREADY_LOGGED_IN.
 - NOT_FOUND (bao gồm tài nguyên không được phép nhìn thấy), FORBIDDEN (thấy phòng nhưng không có quyền quản lý).
 - ALREADY_IN_ROOM, ROOM_LOCKED, INVALID_CATALOG, CATALOG_FULL.
-- SERVER_BUSY (auth queue đầy), DATABASE_ERROR, INVALID_REQUEST.
+- DATABASE_ERROR, INVALID_REQUEST.
 
 ## Đấu giá và thời gian
 

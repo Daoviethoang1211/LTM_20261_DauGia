@@ -16,29 +16,29 @@ def library():
     global _lib
     if _lib is None:
         lib = ctypes.CDLL(str(LIBRARY))
-        lib.bridge_open.argtypes = [ctypes.c_char_p, ctypes.c_int]
-        lib.bridge_open.restype = ctypes.c_void_p
-        lib.bridge_close.argtypes = [ctypes.c_void_p]
-        lib.bridge_close.restype = None
-        lib.bridge_interrupt.argtypes = [ctypes.c_void_p]
-        lib.bridge_interrupt.restype = None
-        # c_void_p, not c_char_p: we need the pointer itself to hand it back to bridge_free.
-        lib.bridge_request.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p, EVENT, ctypes.c_void_p]
-        lib.bridge_request.restype = ctypes.c_void_p
-        lib.bridge_receive.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p)]
-        lib.bridge_receive.restype = ctypes.c_int
-        lib.bridge_free.argtypes = [ctypes.c_void_p]
-        lib.bridge_free.restype = None
+        lib.client_open.argtypes = [ctypes.c_char_p, ctypes.c_int]
+        lib.client_open.restype = ctypes.c_void_p
+        lib.client_close.argtypes = [ctypes.c_void_p]
+        lib.client_close.restype = None
+        lib.client_interrupt.argtypes = [ctypes.c_void_p]
+        lib.client_interrupt.restype = None
+        # c_void_p, not c_char_p: we need the pointer itself to hand it back to client_free_text.
+        lib.client_request_text.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p, EVENT, ctypes.c_void_p]
+        lib.client_request_text.restype = ctypes.c_void_p
+        lib.client_receive_text.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p)]
+        lib.client_receive_text.restype = ctypes.c_int
+        lib.client_free_text.argtypes = [ctypes.c_void_p]
+        lib.client_free_text.restype = None
         _lib = lib
     return _lib
 
 
 def _take(pointer):
-    """Copy a C string returned by the bridge into Python, then free the C copy."""
+    """Copy a C string returned by the C library into Python, then free the C copy."""
     try:
         return json.loads(ctypes.string_at(pointer).decode())
     finally:
-        library().bridge_free(pointer)
+        library().client_free_text(pointer)
 
 
 class Connection:
@@ -47,31 +47,31 @@ class Connection:
     def __init__(self, host, port):
         self._lib = library()
         self._lock = threading.Lock()
-        self._handle = self._lib.bridge_open(host.encode(), int(port))
+        self._handle = self._lib.client_open(host.encode(), int(port))
         if not self._handle:
             raise ConnectionError(f"không kết nối được {host}:{port}")
 
     def request(self, command, payload, on_event=None):
         """Return the response dict, or None if the connection is lost (result of the command unknown)."""
-        # The callback object must stay alive while C may call it: here, only during bridge_request.
+        # The callback object must stay alive while C may call it: here, only during client_request_text.
         callback = EVENT(lambda raw, _: on_event(json.loads(raw.decode()))) if on_event else EVENT()
-        pointer = self._lib.bridge_request(self._handle, command.encode(),
+        pointer = self._lib.client_request_text(self._handle, command.encode(),
                                            json.dumps(payload, ensure_ascii=False).encode(), callback, None)
         return _take(pointer) if pointer else None
 
     def receive(self, timeout_ms):
         """(1, message) | (0, None) on timeout | (-1, None) when disconnected."""
         pointer = ctypes.c_void_p()
-        rc = self._lib.bridge_receive(self._handle, int(timeout_ms), ctypes.byref(pointer))
+        rc = self._lib.client_receive_text(self._handle, int(timeout_ms), ctypes.byref(pointer))
         return (1, _take(pointer.value)) if rc == 1 else (rc, None)
 
     def interrupt(self):
         with self._lock:
             if self._handle:
-                self._lib.bridge_interrupt(self._handle)
+                self._lib.client_interrupt(self._handle)
 
     def close(self):
         with self._lock:
             if self._handle:
-                self._lib.bridge_close(self._handle)
+                self._lib.client_close(self._handle)
                 self._handle = None

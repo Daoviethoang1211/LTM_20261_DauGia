@@ -1,5 +1,6 @@
-#include "client_net.h"
-#include "protocol.h"
+/* Menu dòng lệnh. Mỗi mục menu là một dòng trong bảng ACTIONS: số chọn, lệnh gửi
+ * lên server, khi nào được dùng và những gì cần hỏi người dùng. */
+#include "client.h"
 #include <errno.h>
 #include <poll.h>
 #include <signal.h>
@@ -11,369 +12,531 @@
 #include <unistd.h>
 
 typedef struct {
-    ClientConnection net;
+    Client *client;
     long long user_id, selected_room, joined_room;
     int owner, draft, lost;
 } Menu;
+
 static volatile sig_atomic_t interrupted;
-static void interrupt_menu(int sig) { (void)sig; interrupted = 1; }
-static json_object *field(json_object *value, const char *name) {
-    json_object *result = NULL; json_object_object_get_ex(value, name, &result); return result;
+
+static void on_signal(int sig) {
+    (void)sig;
+    interrupted = 1;
 }
-static long long integer(json_object *value, const char *name) { return json_object_get_int64(field(value, name)); }
-static const char *string(json_object *value, const char *name) {
-    const char *s = json_object_get_string(field(value, name)); return s ? s : "";
-}
-static void display_auction(json_object *item, long long now) {
-    const char *status = string(item, "status");
-    if (!strcmp(status, "LIVE")) {
-        long long deadline = integer(item, "deadline_ms");
-        time_t end = (time_t)((deadline + 999) / 1000);
-        struct tm local;
-        char stamp[48];
-        localtime_r(&end, &local);
-        strftime(stamp, sizeof stamp, "%H:%M:%S %Z", &local);
-        printf("    Giá hiện tại: %lld VND", integer(item, "current_price_vnd"));
-        if (field(item, "leader_user_id")) printf(" | dẫn đầu #%lld", integer(item,"leader_user_id"));
-        if (now) printf(" | còn %lld giây", deadline > now ? (deadline-now+999)/1000 : 0);
-        printf(" | kết thúc %s\n", stamp);
-    } else if (!strcmp(status, "SOLD")) {
-        printf("    Đã bán cho #%lld với giá %lld VND (%s)\n", integer(item,"winner_user_id"),
-               integer(item,"final_price_vnd"), string(item,"finish_method"));
-    } else if (!strcmp(status, "UNSOLD")) puts("    Hết giờ, không có người đặt giá.");
-}
-static void event_received(json_object *event, void *context) {
-    (void)context;
-    const char *name = string(event, "event");
-    printf("\n[Thông báo] %s — phòng %lld (version %lld)", name,
-           integer(event, "room_id"), integer(event, "version"));
-    if (field(event, "item_id")) {
-        printf(" | #%lld %s\n", integer(event, "item_id"), string(event, "title"));
-        if (!strcmp(name,"TIME_WARNING")) puts("    Sắp hết giờ! Còn tối đa 30 giây.");
-        if (json_object_get_boolean(field(event,"extended"))) puts("    Đặt lại thời gian còn 30 giây.");
-        display_auction(event, integer(event,"server_time_ms"));
-    } else printf(" | %s\n", string(event,"username"));
-    fflush(stdout);
-}
-/* Poll stdin and the socket together, including when a prompt is idle. */
-static int input(Menu *menu, const char *prompt, char *buffer, size_t capacity, int secret) {
-    printf("%s", prompt); fflush(stdout);
-    struct termios original, hidden;
-    int terminal = secret && isatty(STDIN_FILENO) && tcgetattr(STDIN_FILENO, &original) == 0;
-    if (terminal) { hidden = original; hidden.c_lflag &= (tcflag_t)~ECHO; tcsetattr(STDIN_FILENO, TCSANOW, &hidden); }
-    int ok = 0;
-    for (;;) {
-        if (interrupted) break;
-        /* A previous recv may already contain events after a response frame. */
-        if (menu->net.received) {
-            json_object *event;
-            int rc;
-            while ((rc = client_receive(&menu->net, 0, &event)) == 1) { event_received(event, menu); json_object_put(event); }
-            if (rc < 0) { menu->lost = 1; break; }
-        }
-        struct pollfd fds[2] = {{.fd=STDIN_FILENO,.events=POLLIN}, {.fd=menu->net.fd,.events=POLLIN}};
-        int ready = poll(fds, 2, -1);
-        if (ready < 0 && errno == EINTR) continue;
-        if (ready < 0) break;
-        if (fds[1].revents) {
-            json_object *event;
-            int rc;
-            while ((rc = client_receive(&menu->net, 0, &event)) == 1) { event_received(event, menu); json_object_put(event); }
-            if (rc < 0) { menu->lost = 1; break; }
-        }
-        if (fds[0].revents & (POLLIN | POLLHUP)) {
-            if (!fgets(buffer, (int)capacity, stdin)) break;
-            size_t length = strlen(buffer);
-            if (length && buffer[length-1] == '\n') { buffer[length-1] = '\0'; ok = 1; }
-            else if (feof(stdin)) ok = 1;
-            else {
-                int c; while ((c = getchar()) != '\n' && c != EOF) {}
-                fprintf(stderr, "Dữ liệu quá dài, vui lòng nhập lại.\n"); break;
-            }
-            if (ok && strlen(buffer) && buffer[strlen(buffer)-1] == '\r') buffer[strlen(buffer)-1] = '\0';
-            break;
-        }
-    }
-    if (terminal) { tcsetattr(STDIN_FILENO, TCSANOW, &original); putchar('\n'); }
-    return ok;
-}
-static int ask_text(Menu *menu, json_object *payload, const char *name, const char *prompt, int secret) {
-    char buffer[1024];
-    if (!input(menu, prompt, buffer, sizeof buffer, secret)) return 0;
-    json_object_object_add(payload, name, json_object_new_string(buffer));
-    memset(buffer, 0, sizeof buffer); return 1;
-}
-static int ask_number(Menu *menu, json_object *payload, const char *name, const char *prompt) {
-    char buffer[64], *end;
-    if (!input(menu, prompt, buffer, sizeof buffer, 0)) return 0;
-    errno = 0; long long value = strtoll(buffer, &end, 10);
-    if (errno || end == buffer || *end) { puts("Cần nhập số nguyên."); return 0; }
-    json_object_object_add(payload, name, json_object_new_int64(value)); return 1;
-}
-static void format_time(long long seconds, char *stamp, size_t size) {
+
+/* ---- In kết quả ---- */
+
+static void format_time(long long seconds, const char *format, char *out, size_t size) {
     time_t value = (time_t)seconds;
     struct tm local;
-    if (!localtime_r(&value, &local) || !strftime(stamp, size, "%Y-%m-%d %H:%M:%S %Z", &local))
-        snprintf(stamp, size, "-");
+    if (!localtime_r(&value, &local) || !strftime(out, size, format, &local)) snprintf(out, size, "-");
 }
-static void display_items(json_object *items, long long now) {
+
+/* Trạng thái đấu giá của một vật phẩm. now = 0 thì không in thời gian còn lại. */
+static void print_auction(json_object *item, long long now) {
+    const char *status = json_str(item, "status");
+    if (!strcmp(status, "LIVE")) {
+        long long deadline = json_int(item, "deadline_ms");
+        char end[48];
+        format_time((deadline + 999) / 1000, "%H:%M:%S %Z", end, sizeof end);
+        printf("    Giá hiện tại: %lld VND", json_int(item, "current_price_vnd"));
+        if (json_get(item, "leader_user_id"))
+            printf(" | dẫn đầu #%lld", json_int(item, "leader_user_id"));
+        if (now) printf(" | còn %lld giây", deadline > now ? (deadline - now + 999) / 1000 : 0);
+        printf(" | kết thúc %s\n", end);
+    } else if (!strcmp(status, "SOLD")) {
+        printf("    Đã bán cho #%lld với giá %lld VND (%s)\n", json_int(item, "winner_user_id"),
+               json_int(item, "final_price_vnd"), json_str(item, "finish_method"));
+    } else if (!strcmp(status, "UNSOLD")) {
+        puts("    Hết giờ, không có người đặt giá.");
+    }
+}
+
+/* Sự kiện server tự gửi tới (người vào phòng, giá mới, sắp hết giờ...). */
+static void print_event(json_object *event, void *context) {
+    (void)context;
+    const char *name = json_str(event, "event");
+    printf("\n[Thông báo] %s — phòng %lld (version %lld)", name,
+           json_int(event, "room_id"), json_int(event, "version"));
+    if (json_get(event, "item_id")) {
+        printf(" | #%lld %s\n", json_int(event, "item_id"), json_str(event, "title"));
+        if (!strcmp(name, "TIME_WARNING")) puts("    Sắp hết giờ! Còn tối đa 30 giây.");
+        if (json_int(event, "extended")) puts("    Đặt lại thời gian còn 30 giây.");
+        print_auction(event, json_int(event, "server_time_ms"));
+    } else {
+        printf(" | %s\n", json_str(event, "username"));
+    }
+    fflush(stdout);
+}
+
+static void print_items(json_object *items, long long now) {
     puts("Vật phẩm (thời gian bắt đầu là dự kiến):");
     for (size_t i = 0; i < json_object_array_length(items); i++) {
         json_object *item = json_object_array_get_idx(items, i);
-        if (field(item,"room_name"))
-            printf("[%zu] Phòng #%lld · %s\n", i+1, integer(item,"room_id"), string(item,"room_name"));
-        char stamp[64];
-        format_time(integer(item, "planned_start_at"), stamp, sizeof stamp);
-        printf("  #%lld [thứ tự %lld] %s | %s\n    Khởi điểm: %lld VND; mua ngay: %lld VND; %s; %lld giây\n    %s\n",
-               integer(item,"id"), integer(item,"queue_position"), string(item,"title"), string(item,"status"),
-               integer(item,"starting_price_vnd"), integer(item,"buy_now_price_vnd"), stamp,
-               integer(item,"duration_sec"), string(item,"description"));
-        display_auction(item, now);
-    }
-}
-static void display(Menu *menu, const char *command, json_object *reply) {
-    if (!json_object_get_boolean(field(reply, "ok"))) { printf("Thất bại: %s\n", string(reply,"error_code")); return; }
-    json_object *data = field(reply,"data"); puts("Thành công.");
-    if (!strcmp(command,"LOGIN")) menu->user_id = integer(data,"user_id");
-    if (!strcmp(command,"LOGOUT")) { menu->user_id = menu->joined_room = menu->selected_room = 0; menu->owner = menu->draft = 0; }
-    if (!strcmp(command,"ROOM_LEAVE")) menu->joined_room = 0;
-    json_object *rooms = field(data,"rooms"), *room = field(data,"room");
-    if (!strcmp(command,"ROOM_CREATE")) room = data;
-    if (room) {
-        menu->selected_room = integer(room,"id");
-        menu->owner = integer(room,"owner_user_id") == menu->user_id;
-        menu->draft = !strcmp(string(room,"status"),"DRAFT");
-        printf("Phòng #%lld: %s | %s | người tổ chức #%lld\n%s\n", menu->selected_room,
-               string(room,"name"), string(room,"status"), integer(room,"owner_user_id"), string(room,"description"));
-        if (!strcmp(command,"ROOM_JOIN")) menu->joined_room = menu->selected_room;
-    }
-    if (rooms) {
-        for (size_t i=0; i<json_object_array_length(rooms); i++) {
-            json_object *r = json_object_array_get_idx(rooms,i);
-            printf("  #%lld | %s | %s | người tổ chức #%lld\n", integer(r,"id"), string(r,"name"), string(r,"status"), integer(r,"owner_user_id"));
-        }
-        if (field(data,"next_offset")) printf("Trang tiếp theo: offset %lld\n",integer(data,"next_offset"));
-    }
-    if (field(data,"items")) display_items(field(data,"items"),integer(data,"server_time_ms"));
-    if (field(data,"members")) {
-        json_object *members=field(data,"members"); puts("Thành viên hiện tại:");
-        for (size_t i=0;i<json_object_array_length(members);i++) {
-            json_object *m=json_object_array_get_idx(members,i);
-            printf("  #%lld %s\n",integer(m,"user_id"),string(m,"username"));
-        }
-    }
-    if (field(data,"item_id")) printf("ID vật phẩm: %lld\n",integer(data,"item_id"));
-    if (!strcmp(command,"REGISTER")) printf("ID tài khoản: %lld. Hãy đăng nhập.\n",integer(data,"user_id"));
-}
-static int ask_time(Menu *menu, json_object *payload, const char *key, const char *prompt, int optional) {
-    char buffer[64]; struct tm tm = {0}; int year,month,day,hour,minute,second=0,used=0;
-    if (!input(menu,prompt,buffer,sizeof buffer,0)) return 0;
-    if (optional && !*buffer) return 1;
-    int with_seconds = strlen(buffer) == 19;
-    int fields = with_seconds
-        ? sscanf(buffer,"%4d-%2d-%2d %2d:%2d:%2d%n",&year,&month,&day,&hour,&minute,&second,&used)
-        : sscanf(buffer,"%4d-%2d-%2d %2d:%2d%n",&year,&month,&day,&hour,&minute,&used);
-    if ((!with_seconds && strlen(buffer)!=16) || fields != 5 + with_seconds || buffer[used] || second<0 || second>59 ||
-        year<1970 || year>9999 || month<1 || month>12 || day<1 || day>31 || hour<0 || hour>23 || minute<0 || minute>59) {
-        puts("Thời gian không hợp lệ."); return 0;
-    }
-    tm.tm_year=year-1900; tm.tm_mon=month-1; tm.tm_mday=day; tm.tm_hour=hour; tm.tm_min=minute; tm.tm_sec=second; tm.tm_isdst=-1;
-    time_t start=mktime(&tm);
-    if (start==(time_t)-1 || tm.tm_year!=year-1900 || tm.tm_mon!=month-1 || tm.tm_mday!=day) { puts("Ngày không hợp lệ."); return 0; }
-    json_object_object_add(payload,key,json_object_new_int64((long long)start));
-    return 1;
-}
-static int item_fields(Menu *menu, json_object *payload) {
-    if (!ask_text(menu,payload,"title","Tên vật phẩm: ",0) || !ask_text(menu,payload,"description","Mô tả: ",0) ||
-        !ask_number(menu,payload,"starting_price_vnd","Giá khởi điểm (VND): ") ||
-        !ask_number(menu,payload,"buy_now_price_vnd","Giá mua ngay (VND): ")) return 0;
-    if (!ask_time(menu,payload,"planned_start_at","Bắt đầu dự kiến GIỜ MÁY WSL (YYYY-MM-DD HH:MM[:SS]): ",0))
-        return 0;
-    return ask_number(menu,payload,"duration_sec","Thời lượng (30–86400 giây): ");
-}
-static void display_history(json_object *data) {
-    json_object *stats = field(data,"summary"), *history = field(data,"history");
-    printf("Đã tham gia: %lld | Đang đấu: %lld | Thắng: %lld | Thua: %lld\n"
-           "Mua ngay: %lld | Chỉ xem: %lld | Lượt đặt giá: %lld\n",
-           integer(stats,"total"), integer(stats,"live"), integer(stats,"won"), integer(stats,"lost"),
-           integer(stats,"bought"), integer(stats,"viewed"), integer(stats,"bids"));
-    for (size_t i=0; i<json_object_array_length(history); i++) {
-        json_object *entry = json_object_array_get_idx(history,i);
-        const char *outcome = string(entry,"outcome");
-        const char *label = !strcmp(outcome,"BOUGHT") ? "Mua ngay" : !strcmp(outcome,"WON") ? "Thắng" :
-            !strcmp(outcome,"LOST") ? "Thua" : !strcmp(outcome,"LIVE") ? "Đang đấu" : "Chỉ xem";
-        char stamp[64];
-        long long finished = integer(entry,"finished_at_ms");
-        format_time((finished ? finished : integer(entry,"started_at_ms"))/1000, stamp, sizeof stamp);
-        printf("[%zu] %s | Phòng #%lld %s | #%lld %s | %s\n", i+1, label, integer(entry,"room_id"),
-               string(entry,"room_name"),integer(entry,"item_id"),string(entry,"title"),stamp);
-        if (integer(entry,"bid_count"))
-            printf("    Bạn đặt %lld lượt, cao nhất %lld VND\n", integer(entry,"bid_count"),integer(entry,"my_highest_vnd"));
-        display_auction(entry, integer(data,"server_time_ms"));
+        if (json_get(item, "room_name"))   /* kết quả tìm kiếm có kèm phòng */
+            printf("[%zu] Phòng #%lld · %s\n", i + 1, json_int(item, "room_id"),
+                   json_str(item, "room_name"));
+        char start[64];
+        format_time(json_int(item, "planned_start_at"), "%Y-%m-%d %H:%M:%S %Z", start, sizeof start);
+        printf("  #%lld [thứ tự %lld] %s | %s\n", json_int(item, "id"),
+               json_int(item, "queue_position"), json_str(item, "title"), json_str(item, "status"));
+        printf("    Khởi điểm: %lld VND; mua ngay: %lld VND; %s; %lld giây\n    %s\n",
+               json_int(item, "starting_price_vnd"), json_int(item, "buy_now_price_vnd"), start,
+               json_int(item, "duration_sec"), json_str(item, "description"));
+        print_auction(item, now);
     }
 }
 
+/* In phản hồi của một lệnh và nhớ lại đang đăng nhập, xem phòng, ở phòng nào. */
+static void handle_reply(Menu *menu, const char *command, json_object *reply) {
+    if (!json_int(reply, "ok")) {
+        printf("Thất bại: %s\n", json_str(reply, "error_code"));
+        return;
+    }
+    puts("Thành công.");
+    json_object *data = json_get(reply, "data");
+    json_object *room = !strcmp(command, "ROOM_CREATE") ? data : json_get(data, "room");
+    json_object *rooms = json_get(data, "rooms"), *items = json_get(data, "items");
+    json_object *members = json_get(data, "members");
+
+    if (!strcmp(command, "REGISTER"))
+        printf("ID tài khoản: %lld. Hãy đăng nhập.\n", json_int(data, "user_id"));
+    if (!strcmp(command, "LOGIN")) menu->user_id = json_int(data, "user_id");
+    if (!strcmp(command, "LOGOUT")) {
+        menu->user_id = menu->selected_room = menu->joined_room = 0;
+        menu->owner = menu->draft = 0;
+    }
+    if (!strcmp(command, "ROOM_LEAVE")) menu->joined_room = 0;
+    if (room) {
+        menu->selected_room = json_int(room, "id");
+        menu->owner = json_int(room, "owner_user_id") == menu->user_id;
+        menu->draft = !strcmp(json_str(room, "status"), "DRAFT");
+        if (!strcmp(command, "ROOM_JOIN")) menu->joined_room = menu->selected_room;
+        printf("Phòng #%lld: %s | %s | người tổ chức #%lld\n%s\n", menu->selected_room,
+               json_str(room, "name"), json_str(room, "status"),
+               json_int(room, "owner_user_id"), json_str(room, "description"));
+    }
+    if (rooms) {
+        for (size_t i = 0; i < json_object_array_length(rooms); i++) {
+            json_object *r = json_object_array_get_idx(rooms, i);
+            printf("  #%lld | %s | %s | người tổ chức #%lld\n", json_int(r, "id"),
+                   json_str(r, "name"), json_str(r, "status"), json_int(r, "owner_user_id"));
+        }
+        if (json_get(data, "next_offset"))
+            printf("Trang tiếp theo: offset %lld\n", json_int(data, "next_offset"));
+    }
+    if (items) print_items(items, json_int(data, "server_time_ms"));
+    if (members) {
+        puts("Thành viên hiện tại:");
+        for (size_t i = 0; i < json_object_array_length(members); i++) {
+            json_object *m = json_object_array_get_idx(members, i);
+            printf("  #%lld %s\n", json_int(m, "user_id"), json_str(m, "username"));
+        }
+    }
+    if (json_get(data, "item_id")) printf("ID vật phẩm: %lld\n", json_int(data, "item_id"));
+}
+
+/* ---- Nhập liệu ---- */
+
+/* In mọi sự kiện đã tới. Trả -1 nếu mất kết nối. */
+static int show_events(Menu *menu) {
+    json_object *event;
+    int rc;
+    while ((rc = client_receive(menu->client, 0, &event)) == 1) {
+        print_event(event, NULL);
+        json_object_put(event);
+    }
+    if (rc < 0) menu->lost = 1;
+    return rc;
+}
+
+static int read_line(char *buffer, size_t size) {
+    if (!fgets(buffer, (int)size, stdin)) return 0;
+    size_t length = strlen(buffer);
+    if (length && buffer[length - 1] != '\n' && !feof(stdin)) {
+        for (int c = getchar(); c != '\n' && c != EOF; c = getchar()) {}
+        fprintf(stderr, "Dữ liệu quá dài, vui lòng nhập lại.\n");
+        return 0;
+    }
+    buffer[strcspn(buffer, "\r\n")] = '\0';
+    return 1;
+}
+
+/* Hỏi một dòng. Trong lúc chờ gõ vẫn nhận và in sự kiện từ server (poll cả hai). */
+static int input(Menu *menu, const char *prompt, char *buffer, size_t size, int secret) {
+    printf("%s", prompt);
+    fflush(stdout);
+    struct termios original;
+    int hide = secret && tcgetattr(STDIN_FILENO, &original) == 0;   /* chỉ khi là terminal */
+    if (hide) {
+        struct termios hidden = original;
+        hidden.c_lflag &= (tcflag_t)~ECHO;
+        tcsetattr(STDIN_FILENO, TCSANOW, &hidden);
+    }
+    int ok = 0;
+    while (!interrupted && show_events(menu) >= 0) {
+        struct pollfd fds[2] = {{.fd = STDIN_FILENO, .events = POLLIN},
+                                {.fd = menu->client->fd, .events = POLLIN}};
+        int ready = poll(fds, 2, -1);
+        if (ready < 0 && errno != EINTR) break;
+        if (ready > 0 && fds[0].revents) {
+            ok = read_line(buffer, size);
+            break;
+        }
+    }
+    if (hide) {
+        tcsetattr(STDIN_FILENO, TCSANOW, &original);
+        putchar('\n');
+    }
+    return ok;
+}
+
+static int parse_number(const char *text, long long *value) {
+    char *end;
+    errno = 0;
+    *value = strtoll(text, &end, 10);
+    return !errno && end != text && !*end;
+}
+
+/* "YYYY-MM-DD HH:MM[:SS]" theo giờ máy đang chạy. */
+static int parse_time(const char *text, long long *seconds) {
+    struct tm tm = {0};
+    char extra;
+    size_t length = strlen(text);
+    int fields = sscanf(text, "%4d-%2d-%2d %2d:%2d:%2d%c", &tm.tm_year, &tm.tm_mon, &tm.tm_mday,
+                        &tm.tm_hour, &tm.tm_min, &tm.tm_sec, &extra);
+    if (!(length == 16 && fields == 5) && !(length == 19 && fields == 6)) return 0;
+    tm.tm_year -= 1900;
+    tm.tm_mon -= 1;
+    tm.tm_isdst = -1;
+    struct tm real = tm;
+    time_t value = mktime(&real);
+    *seconds = (long long)value;
+    /* mktime tự dồn ngày sai (30/02 thành 02/03), nên đổi khác là không hợp lệ. */
+    return value != -1 && real.tm_year == tm.tm_year && real.tm_mon == tm.tm_mon &&
+           real.tm_mday == tm.tm_mday && real.tm_hour == tm.tm_hour && real.tm_min == tm.tm_min &&
+           real.tm_sec == tm.tm_sec;
+}
+
+typedef struct {
+    char type;   /* t: chữ, p: mật khẩu, n: số, d: thời gian, o: thời gian bỏ trống được,
+                    l: danh sách số, c: xác nhận y/n */
+    const char *name, *prompt;
+} Field;
+
+/* Hỏi một trường và ghi vào payload. Trả 0 nếu phải hủy lệnh. */
+static int ask(Menu *menu, json_object *payload, const Field *field) {
+    char text[1024];
+    long long number;
+    if (!input(menu, field->prompt, text, sizeof text, field->type == 'p')) return 0;
+    switch (field->type) {
+    case 't':
+    case 'p':
+        json_set_str(payload, field->name, text);
+        memset(text, 0, sizeof text);
+        return 1;
+    case 'n':
+        if (!parse_number(text, &number)) break;
+        json_set_int(payload, field->name, number);
+        return 1;
+    case 'o':
+        if (!*text) return 1;
+        /* fall through */
+    case 'd':
+        if (!parse_time(text, &number)) {
+            puts("Thời gian không hợp lệ.");
+            return 0;
+        }
+        json_set_int(payload, field->name, number);
+        return 1;
+    case 'l': {
+        json_object *list = json_object_new_array();
+        json_object_object_add(payload, field->name, list);
+        for (char *word = strtok(text, " "); word; word = strtok(NULL, " ")) {
+            if (!parse_number(word, &number)) {
+                puts("Cần nhập số nguyên.");
+                return 0;
+            }
+            json_object_array_add(list, json_object_new_int64(number));
+        }
+        return 1;
+    }
+    default:   /* 'c' */
+        return !strcmp(text, "y");
+    }
+    puts("Cần nhập số nguyên.");
+    return 0;
+}
+
+/* Hỏi lần lượt các trường; danh sách kết thúc bằng một phần tử rỗng. */
+static int ask_all(Menu *menu, json_object *payload, const Field *fields) {
+    for (; fields && fields->type; fields++)
+        if (!ask(menu, payload, fields)) return 0;
+    return 1;
+}
+
+/* Gửi lệnh, chờ phản hồi. NULL nghĩa là mất kết nối. */
+static json_object *call(Menu *menu, const char *command, json_object *payload) {
+    json_object *reply = client_request(menu->client, command, payload, print_event, NULL);
+    if (!reply) menu->lost = 1;
+    return reply;
+}
+
+/* ---- Tìm kiếm (17) và lịch sử (18): xem theo trang ---- */
+
+static void print_history(json_object *data) {
+    static const char *outcomes[][2] = {
+        {"BOUGHT", "Mua ngay"}, {"WON", "Thắng"}, {"LOST", "Thua"}, {"LIVE", "Đang đấu"}};
+    json_object *s = json_get(data, "summary"), *rows = json_get(data, "history");
+    printf("Đã tham gia: %lld | Đang đấu: %lld | Thắng: %lld | Thua: %lld\n",
+           json_int(s, "total"), json_int(s, "live"), json_int(s, "won"), json_int(s, "lost"));
+    printf("Mua ngay: %lld | Chỉ xem: %lld | Lượt đặt giá: %lld\n",
+           json_int(s, "bought"), json_int(s, "viewed"), json_int(s, "bids"));
+    for (size_t i = 0; i < json_object_array_length(rows); i++) {
+        json_object *row = json_object_array_get_idx(rows, i);
+        const char *label = "Chỉ xem";
+        for (size_t k = 0; k < 4; k++)
+            if (!strcmp(json_str(row, "outcome"), outcomes[k][0])) label = outcomes[k][1];
+        long long finished = json_int(row, "finished_at_ms");
+        char when[64];
+        format_time((finished ? finished : json_int(row, "started_at_ms")) / 1000,
+                    "%Y-%m-%d %H:%M:%S %Z", when, sizeof when);
+        printf("[%zu] %s | Phòng #%lld %s | #%lld %s | %s\n", i + 1, label,
+               json_int(row, "room_id"), json_str(row, "room_name"),
+               json_int(row, "item_id"), json_str(row, "title"), when);
+        if (json_int(row, "bid_count"))
+            printf("    Bạn đặt %lld lượt, cao nhất %lld VND\n", json_int(row, "bid_count"),
+                   json_int(row, "my_highest_vnd"));
+        print_auction(row, json_int(data, "server_time_ms"));
+    }
+}
+
+static void print_bids(json_object *bids, long long item_id) {
+    printf("Các lần bạn đặt giá cho vật phẩm #%lld\n", item_id);
+    for (size_t i = 0; i < json_object_array_length(bids); i++) {
+        json_object *bid = json_object_array_get_idx(bids, i);
+        char when[64];
+        format_time(json_int(bid, "created_at_ms") / 1000, "%Y-%m-%d %H:%M:%S %Z", when, sizeof when);
+        printf("    %s | %lld VND\n", when, json_int(bid, "amount_vnd"));
+    }
+}
+
+/* search = 1: tìm vật phẩm. search = 0: lịch sử, hoặc các lần đặt giá nếu có item_id. */
 static void browse(Menu *menu, int search, long long item_id) {
-    json_object *payload = json_object_new_object();
+    static const Field FILTERS[] = {{'t', "query", "Từ khóa: "},
+                                    {'o', "from_at", "Từ (bao gồm): "},
+                                    {'o', "to_at", "Đến (không bao gồm): "},
+                                    {0, NULL, NULL}};
     const char *command = search ? "ITEM_SEARCH" : "HISTORY_GET";
     const char *key = search ? "items" : item_id ? "bids" : "history";
+    json_object *payload = json_object_new_object(), *reply = NULL;
+    long long offset = 0;
+
     if (search) {
         puts("Tìm theo tên, mô tả và giờ mở dự kiến. Nhấn Enter để bỏ qua từng bộ lọc.");
         puts("Giờ máy WSL, định dạng YYYY-MM-DD HH:MM[:SS].");
-        if (!ask_text(menu,payload,"query","Từ khóa: ",0) ||
-            !ask_time(menu,payload,"from_at","Từ (bao gồm): ",1) ||
-            !ask_time(menu,payload,"to_at","Đến (không bao gồm): ",1)) goto done;
-    } else if (item_id) json_object_object_add(payload,"item_id",json_object_new_int64(item_id));
-    long long offset = 0;
+        if (!ask_all(menu, payload, FILTERS)) goto done;
+    } else if (item_id) {
+        json_set_int(payload, "item_id", item_id);
+    }
     for (;;) {
-        json_object_object_add(payload,"offset",json_object_new_int64(offset));
-        json_object *reply = client_request(&menu->net,command,payload,event_received,menu);
-        if (!reply) { menu->lost=1; break; }
-        json_object *data=field(reply,"data"), *rows=field(data,key);
-        if (!rows) { display(menu,command,reply); json_object_put(reply); break; }
-        size_t count=json_object_array_length(rows);
-        if (search && count) display_items(rows,integer(data,"server_time_ms"));
-        else if (!search && !item_id) display_history(data);
-        else if (item_id) {
-            printf("Các lần bạn đặt giá cho vật phẩm #%lld\n", item_id);
-            for (size_t i=0; i<count; i++) {
-                json_object *bid=json_object_array_get_idx(rows,i);
-                char stamp[64];
-                format_time(integer(bid,"created_at_ms")/1000,stamp,sizeof stamp);
-                printf("    %s | %lld VND\n", stamp,integer(bid,"amount_vnd"));
-            }
+        json_set_int(payload, "offset", offset);
+        json_object_put(reply);
+        if (!(reply = call(menu, command, payload))) break;
+        json_object *data = json_get(reply, "data"), *rows = json_get(data, key);
+        if (!rows) {   /* server báo lỗi */
+            handle_reply(menu, command, reply);
+            break;
         }
+        size_t count = json_object_array_length(rows);
+        int more = json_get(data, "next_offset") != NULL;
+        if (item_id) print_bids(rows, item_id);
+        else if (!search) print_history(data);
+        else if (count) print_items(rows, json_int(data, "server_time_ms"));
         if (!count) puts("Không có kết quả.");
-        int more=field(data,"next_offset")!=NULL;
-        if (!count || (item_id && !more)) { json_object_put(reply); break; }
-        if (!item_id) puts(search ? "Nhập số [dòng] để vào phòng." : "Nhập số [dòng] để xem các lần đặt giá.");
+        if (!count || (item_id && !more)) break;
+
+        if (!item_id)
+            puts(search ? "Nhập số [dòng] để vào phòng." : "Nhập số [dòng] để xem các lần đặt giá.");
         char choice[32];
-        if (!input(menu,more ? "n. Trang sau | 0. Quay lại: " : "0. Quay lại: ",choice,sizeof choice,0) ||
-            !*choice || !strcmp(choice,"0")) { json_object_put(reply); break; }
-        if (more && !strcmp(choice,"n")) {
-            offset=integer(data,"next_offset");
-            json_object_put(reply);
+        long long index = 0;
+        if (!input(menu, more ? "n. Trang sau | 0. Quay lại: " : "0. Quay lại: ",
+                   choice, sizeof choice, 0) || !*choice || !strcmp(choice, "0"))
+            break;
+        if (more && !strcmp(choice, "n")) {
+            offset = json_int(data, "next_offset");
             continue;
         }
-        char *end;
-        long index=strtol(choice,&end,10);
-        if (item_id || *end || index<1 || (size_t)index>count) {
+        if (item_id || !parse_number(choice, &index) || index < 1 || index > (long long)count) {
             puts("Lựa chọn không hợp lệ.");
-            json_object_put(reply);
             continue;
         }
-        json_object *row=json_object_array_get_idx(rows,(size_t)index-1);
-        if (search) {
-            json_object *join=json_object_new_object();
-            json_object_object_add(join,"room_id",json_object_new_int64(integer(row,"room_id")));
-            json_object *joined=client_request(&menu->net,"ROOM_JOIN",join,event_received,menu);
-            if (joined) display(menu,"ROOM_JOIN",joined);
-            else menu->lost=1;
+        json_object *row = json_object_array_get_idx(rows, (size_t)index - 1);
+        if (search) {   /* vào phòng chứa vật phẩm vừa chọn */
+            json_object *join = json_object_new_object();
+            json_set_int(join, "room_id", json_int(row, "room_id"));
+            json_object *joined = call(menu, "ROOM_JOIN", join);
+            if (joined) handle_reply(menu, "ROOM_JOIN", joined);
             json_object_put(joined);
             json_object_put(join);
-        } else browse(menu,0,integer(row,"item_id"));
-        json_object_put(reply);
+        } else {
+            browse(menu, 0, json_int(row, "item_id"));
+        }
         break;
     }
 done:
+    json_object_put(reply);
     json_object_put(payload);
 }
 
-static int menu_run(Menu *menu) {
-    setvbuf(stdin,NULL,_IONBF,0);
-    puts("ĐẤU GIÁ — PHASE 4 | Bước giá tối thiểu 10.000 VND");
-    for (;;) {
-        if (interrupted) break;
-        char choice[32]; const char *command=NULL;
-        printf("\nTài khoản #%lld | đang xem phòng #%lld | tham gia phòng #%lld\n",menu->user_id,menu->selected_room,menu->joined_room);
-        if (!menu->user_id) puts("1. Đăng ký   2. Đăng nhập   0. Thoát");
-        else {
-            puts("1. Đăng xuất  2. Đổi mật khẩu  3. Tạo phòng nháp  4. Danh sách phòng\n5. Xem/chọn phòng  6. Vào phòng  7. Rời phòng  13. Snapshot  14. Xem vật phẩm");
-            if (menu->owner && menu->draft) puts("Danh mục phòng nháp đang chọn: 8. Thêm  9. Sửa  10. Xóa  11. Sắp thứ tự  12. Công bố");
-            if (menu->joined_room) printf("Phòng #%lld: 15. Đặt giá  16. Mua ngay\n", menu->joined_room);
-            puts("17. Tìm vật phẩm  18. Lịch sử và thống kê cá nhân");
-            puts("0. Thoát");
-        }
-        if (!input(menu,"Chọn: ",choice,sizeof choice,0) || !strcmp(choice,"0")) break;
-        if (menu->user_id && (!strcmp(choice,"17") || !strcmp(choice,"18"))) {
-            browse(menu,!strcmp(choice,"17"),0);
-            if (menu->lost) break;
-            continue;
-        }
-        json_object *p=json_object_new_object(); int valid=1;
-        if (!menu->user_id) {
-            if (!strcmp(choice,"1")) command="REGISTER";
-            else if (!strcmp(choice,"2")) command="LOGIN";
-            if (command) valid=ask_text(menu,p,"username","Tên đăng nhập (3–32 ký tự a-z, 0-9, _): ",0) && ask_text(menu,p,"password","Mật khẩu (8–128 byte): ",1);
-        } else if (!strcmp(choice,"1")) command="LOGOUT";
-        else if (!strcmp(choice,"2")) { command="PASSWORD_CHANGE"; valid=ask_text(menu,p,"old_password","Mật khẩu hiện tại: ",1) && ask_text(menu,p,"new_password","Mật khẩu mới: ",1); }
-        else if (!strcmp(choice,"3")) { command="ROOM_CREATE"; valid=ask_text(menu,p,"name","Tên phòng: ",0) && ask_text(menu,p,"description","Mô tả: ",0); }
-        else if (!strcmp(choice,"4")) { command="ROOM_LIST"; valid=ask_number(menu,p,"offset","Offset (trang đầu nhập 0): "); }
-        else if (!strcmp(choice,"5") || !strcmp(choice,"6") || !strcmp(choice,"13") || !strcmp(choice,"14")) {
-            command=!strcmp(choice,"5")?"ROOM_DETAIL":!strcmp(choice,"6")?"ROOM_JOIN":!strcmp(choice,"13")?"ROOM_SNAPSHOT":"ITEM_LIST";
-            valid=ask_number(menu,p,"room_id","ID phòng: ");
-        } else if (!strcmp(choice,"7")) command="ROOM_LEAVE";
-        else if (menu->joined_room && (!strcmp(choice,"15") || !strcmp(choice,"16"))) {
-            int buy = !strcmp(choice,"16");
-            command = buy ? "BUY_NOW" : "BID";
-            json_object_object_add(p,"room_id",json_object_new_int64(menu->joined_room));
-            valid = ask_number(menu,p,"item_id","ID vật phẩm trong phòng đang tham gia: ");
-            if (valid && !buy) valid = ask_number(menu,p,"amount_vnd","Giá đặt (VND): ");
-            if (valid && buy) {
-                char answer[16];
-                valid = input(menu,"Mua ngay theo giá niêm yết? (y/n): ",answer,sizeof answer,0) &&
-                        !strcmp(answer,"y");
-            }
-        }
-        else if (menu->owner && menu->draft) {
-            json_object_object_add(p,"room_id",json_object_new_int64(menu->selected_room));
-            if (!strcmp(choice,"8")) { command="ITEM_CREATE"; valid=item_fields(menu,p); }
-            else if (!strcmp(choice,"9")) { command="ITEM_UPDATE"; valid=ask_number(menu,p,"item_id","ID vật phẩm: ") && item_fields(menu,p); }
-            else if (!strcmp(choice,"10")) { command="ITEM_DELETE"; valid=ask_number(menu,p,"item_id","ID vật phẩm: "); }
-            else if (!strcmp(choice,"11")) {
-                command="ITEM_REORDER"; char order[1024]={0};
-                valid=input(menu,"Toàn bộ ID theo thứ tự mới, cách nhau bằng dấu cách: ",order,sizeof order,0);
-                json_object *ids=json_object_new_array(); char *position=order;
-                while (valid && *position) {
-                    while (*position==' ') position++;
-                    if (!*position) break;
-                    char *end; errno=0; long long value=strtoll(position,&end,10);
-                    if (errno || end==position || (*end && *end!=' ')) { valid=0; break; }
-                    json_object_array_add(ids,json_object_new_int64(value)); position=end;
-                }
-                json_object_object_add(p,"item_ids",ids);
-            } else if (!strcmp(choice,"12")) command="ROOM_PUBLISH";
-        }
-        if (command && valid) {
-            json_object *reply=client_request(&menu->net,command,p,event_received,menu);
-            if (!reply) { menu->lost=1; json_object_put(p); break; }
-            display(menu,command,reply); json_object_put(reply);
-        } else if (!command) puts("Lựa chọn không hợp lệ.");
-        json_object_put(p);
-        if (menu->lost) break;
-    }
-    if (menu->lost) fprintf(stderr,"Mất kết nối hoặc hết thời gian chờ. Hãy mở lại client và đăng nhập.\n");
-    return menu->lost ? 1 : 0;
+/* ---- Bảng menu ---- */
+
+static const Field ACCOUNT[] = {
+    {'t', "username", "Tên đăng nhập (3–32 ký tự a-z, 0-9, _): "},
+    {'p', "password", "Mật khẩu (8–128 byte): "}, {0, NULL, NULL}};
+static const Field PASSWORDS[] = {
+    {'p', "old_password", "Mật khẩu hiện tại: "},
+    {'p', "new_password", "Mật khẩu mới: "}, {0, NULL, NULL}};
+static const Field NEW_ROOM[] = {
+    {'t', "name", "Tên phòng: "}, {'t', "description", "Mô tả: "}, {0, NULL, NULL}};
+static const Field PAGE[] = {{'n', "offset", "Offset (trang đầu nhập 0): "}, {0, NULL, NULL}};
+static const Field ROOM_ID[] = {{'n', "room_id", "ID phòng: "}, {0, NULL, NULL}};
+/* Sửa vật phẩm dùng cả bảng; thêm mới thì bỏ dòng ID đầu tiên (ITEM + 1). */
+static const Field ITEM[] = {
+    {'n', "item_id", "ID vật phẩm: "},
+    {'t', "title", "Tên vật phẩm: "},
+    {'t', "description", "Mô tả: "},
+    {'n', "starting_price_vnd", "Giá khởi điểm (VND): "},
+    {'n', "buy_now_price_vnd", "Giá mua ngay (VND): "},
+    {'d', "planned_start_at", "Bắt đầu dự kiến GIỜ MÁY WSL (YYYY-MM-DD HH:MM[:SS]): "},
+    {'n', "duration_sec", "Thời lượng (30–86400 giây): "},
+    {0, NULL, NULL}};
+static const Field ITEM_ID[] = {{'n', "item_id", "ID vật phẩm: "}, {0, NULL, NULL}};
+static const Field ORDER[] = {
+    {'l', "item_ids", "Toàn bộ ID theo thứ tự mới, cách nhau bằng dấu cách: "}, {0, NULL, NULL}};
+static const Field BID[] = {
+    {'n', "item_id", "ID vật phẩm trong phòng đang tham gia: "},
+    {'n', "amount_vnd", "Giá đặt (VND): "}, {0, NULL, NULL}};
+static const Field BUY[] = {
+    {'n', "item_id", "ID vật phẩm trong phòng đang tham gia: "},
+    {'c', NULL, "Mua ngay theo giá niêm yết? (y/n): "}, {0, NULL, NULL}};
+
+/* Khi nào mục menu dùng được. DRAFT và JOINED tự thêm room_id vào payload. */
+enum { GUEST, USER, DRAFT, JOINED };
+
+static const struct {
+    const char *key, *command;
+    int need;
+    const Field *fields;
+} ACTIONS[] = {
+    {"1", "REGISTER", GUEST, ACCOUNT},
+    {"2", "LOGIN", GUEST, ACCOUNT},
+    {"1", "LOGOUT", USER, NULL},
+    {"2", "PASSWORD_CHANGE", USER, PASSWORDS},
+    {"3", "ROOM_CREATE", USER, NEW_ROOM},
+    {"4", "ROOM_LIST", USER, PAGE},
+    {"5", "ROOM_DETAIL", USER, ROOM_ID},
+    {"6", "ROOM_JOIN", USER, ROOM_ID},
+    {"7", "ROOM_LEAVE", USER, NULL},
+    {"8", "ITEM_CREATE", DRAFT, ITEM + 1},
+    {"9", "ITEM_UPDATE", DRAFT, ITEM},
+    {"10", "ITEM_DELETE", DRAFT, ITEM_ID},
+    {"11", "ITEM_REORDER", DRAFT, ORDER},
+    {"12", "ROOM_PUBLISH", DRAFT, NULL},
+    {"13", "ROOM_SNAPSHOT", USER, ROOM_ID},
+    {"14", "ITEM_LIST", USER, ROOM_ID},
+    {"15", "BID", JOINED, BID},
+    {"16", "BUY_NOW", JOINED, BUY},
+};
+
+static int allowed(const Menu *menu, int need) {
+    if (need == GUEST) return !menu->user_id;
+    if (!menu->user_id) return 0;
+    if (need == DRAFT) return menu->owner && menu->draft;
+    if (need == JOINED) return menu->joined_room != 0;
+    return 1;
 }
-int main(int argc, char **argv) {
-    if (argc!=3 && argc!=4) { fprintf(stderr,"usage: %s HOST_IPV4 PORT ['JSON']\nOmit JSON for interactive menu.\n",argv[0]); return 1; }
-    char *end; errno=0; long port=strtol(argv[2],&end,10);
-    if (errno || end==argv[2] || *end || port<1 || port>65535) return 1;
-    Menu menu={0};
-    struct sigaction action = {0};
-    action.sa_handler = interrupt_menu;
-    sigemptyset(&action.sa_mask);
-    sigaction(SIGINT, &action, NULL); sigaction(SIGTERM, &action, NULL);
-    if (client_connect(&menu.net,argv[1],(int)port)<0) { perror("connect"); return 1; }
-    int result=1;
-    if (argc==3) result=menu_run(&menu);
-    else {
-        json_object *request=protocol_parse((const unsigned char *)argv[3],strlen(argv[3])), *reply=NULL;
-        if (request && client_send(&menu.net,request)==0 && client_receive(&menu.net,30000,&reply)==1) {
-            puts(json_object_to_json_string_ext(reply,JSON_C_TO_STRING_PLAIN)); result=0;
-        }
-        json_object_put(request); json_object_put(reply);
-        if (result) fprintf(stderr,"Invalid JSON, connection or frame transfer failed\n");
+
+static void print_menu(const Menu *menu) {
+    printf("\nTài khoản #%lld | đang xem phòng #%lld | tham gia phòng #%lld\n",
+           menu->user_id, menu->selected_room, menu->joined_room);
+    if (!menu->user_id) {
+        puts("1. Đăng ký   2. Đăng nhập   0. Thoát");
+        return;
     }
-    client_close(&menu.net); return result;
+    puts("1. Đăng xuất  2. Đổi mật khẩu  3. Tạo phòng nháp  4. Danh sách phòng\n"
+         "5. Xem/chọn phòng  6. Vào phòng  7. Rời phòng  13. Snapshot  14. Xem vật phẩm");
+    if (allowed(menu, DRAFT))
+        puts("Danh mục phòng nháp đang chọn: 8. Thêm  9. Sửa  10. Xóa  11. Sắp thứ tự  12. Công bố");
+    if (menu->joined_room) printf("Phòng #%lld: 15. Đặt giá  16. Mua ngay\n", menu->joined_room);
+    puts("17. Tìm vật phẩm  18. Lịch sử và thống kê cá nhân\n0. Thoát");
+}
+
+/* Thực hiện một lựa chọn trong bảng ACTIONS. */
+static void run_choice(Menu *menu, const char *choice) {
+    for (size_t i = 0; i < sizeof ACTIONS / sizeof *ACTIONS; i++) {
+        if (strcmp(choice, ACTIONS[i].key) || !allowed(menu, ACTIONS[i].need)) continue;
+        json_object *payload = json_object_new_object();
+        if (ACTIONS[i].need == DRAFT) json_set_int(payload, "room_id", menu->selected_room);
+        if (ACTIONS[i].need == JOINED) json_set_int(payload, "room_id", menu->joined_room);
+        if (ask_all(menu, payload, ACTIONS[i].fields)) {
+            json_object *reply = call(menu, ACTIONS[i].command, payload);
+            if (reply) handle_reply(menu, ACTIONS[i].command, reply);
+            json_object_put(reply);
+        }
+        json_object_put(payload);
+        return;
+    }
+    puts("Lựa chọn không hợp lệ.");
+}
+
+static int run_menu(Menu *menu) {
+    setvbuf(stdin, NULL, _IONBF, 0);   /* để poll thấy đúng dữ liệu chưa đọc */
+    puts("ĐẤU GIÁ — PHASE 4 | Bước giá tối thiểu 10.000 VND");
+    while (!interrupted && !menu->lost) {
+        char choice[32];
+        print_menu(menu);
+        if (!input(menu, "Chọn: ", choice, sizeof choice, 0) || !strcmp(choice, "0")) break;
+        if (menu->user_id && (!strcmp(choice, "17") || !strcmp(choice, "18")))
+            browse(menu, !strcmp(choice, "17"), 0);
+        else
+            run_choice(menu, choice);
+    }
+    if (menu->lost)
+        fprintf(stderr, "Mất kết nối hoặc hết thời gian chờ. Hãy mở lại client và đăng nhập.\n");
+    return menu->lost;
+}
+
+/* Gửi đúng một message JSON rồi in phản hồi (dùng để thử nghiệm và cho test). */
+static int run_once(Client *client, const char *json) {
+    json_object *request = protocol_parse((const unsigned char *)json, strlen(json)), *reply = NULL;
+    int ok = request && client_send(client, request) == 0 &&
+             client_receive(client, 30000, &reply) == 1;
+    if (ok) puts(json_object_to_json_string_ext(reply, JSON_C_TO_STRING_PLAIN));
+    else fprintf(stderr, "Invalid JSON, connection or frame transfer failed\n");
+    json_object_put(request);
+    json_object_put(reply);
+    return !ok;
+}
+
+int main(int argc, char **argv) {
+    if (argc != 3 && argc != 4) {
+        fprintf(stderr, "usage: %s HOST_IPV4 PORT ['JSON']\nOmit JSON for interactive menu.\n", argv[0]);
+        return 1;
+    }
+    long long port;
+    if (!parse_number(argv[2], &port) || port < 1 || port > 65535) return 1;
+    struct sigaction action = {.sa_handler = on_signal};   /* không SA_RESTART: poll bị ngắt */
+    sigemptyset(&action.sa_mask);
+    sigaction(SIGINT, &action, NULL);
+    sigaction(SIGTERM, &action, NULL);
+
+    Menu menu = {.client = client_open(argv[1], (int)port)};
+    if (!menu.client) {
+        perror("connect");
+        return 1;
+    }
+    int result = argc == 3 ? run_menu(&menu) : run_once(menu.client, argv[3]);
+    client_close(menu.client);
+    return result;
 }

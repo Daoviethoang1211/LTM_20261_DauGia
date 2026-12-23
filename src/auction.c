@@ -1,210 +1,221 @@
-#include "auction.h"
-#include "protocol.h"
-#include "storage.h"
+/* Đấu giá: mỗi phòng đấu lần lượt từng vật phẩm theo hàng đợi.
+ *   QUEUED --đến giờ--> LIVE --hết giờ--> SOLD / UNSOLD      (mua ngay --> SOLD)
+ * Mọi thay đổi được commit vào CSDL trước khi báo cho client. */
+#include "server.h"
+#include <limits.h>
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
 
-#define WARNING_MS 30000LL
+#define WARNING_MS 30000LL   /* cảnh báo và gia hạn trong 30 giây cuối */
+#define MIN_STEP 10000LL     /* bước giá tối thiểu (VND) */
+
+static long long clock_offset_ms;
+static long long next_due_ms;   /* chưa đến mốc này thì không cần hỏi CSDL */
 
 static long long clock_ms(clockid_t clock) {
     struct timespec ts;
     clock_gettime(clock, &ts);
     return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
-void auction_clock_init(App *app) {
-    app->clock_offset_ms = clock_ms(CLOCK_REALTIME) - clock_ms(CLOCK_MONOTONIC);
+
+void auction_init(void) {
+    clock_offset_ms = clock_ms(CLOCK_REALTIME) - clock_ms(CLOCK_MONOTONIC);
+    next_due_ms = 0;
 }
-long long auction_now(const App *app) {
-    return app->clock_offset_ms + clock_ms(CLOCK_MONOTONIC);
+
+/* Giờ thực, nhưng không nhảy khi ai đó chỉnh đồng hồ máy. */
+long long now_ms(void) {
+    return clock_offset_ms + clock_ms(CLOCK_MONOTONIC);
 }
-int auction_timeout(const App *app) {
-    long long delay = app->next_auction_ms - auction_now(app);
+
+void auction_reschedule(void) {
+    next_due_ms = 0;
+}
+
+int auction_timeout(void) {
+    long long delay = next_due_ms - now_ms();
     return delay <= 0 ? 0 : delay < 250 ? (int)delay : 250;
 }
 
-/* Called inside the join or item-start transaction. A spectator counts once. */
-int auction_join(App *app, long long room_id, long long user_id) {
-    return db_execute(db_prepare(app->db,
-        "INSERT OR IGNORE INTO participations(item_id,user_id) "
-        "SELECT i.id,? FROM items i JOIN rooms r ON i.room_id=r.id "
-        "WHERE i.room_id=? AND i.status='LIVE' AND r.owner_user_id<>?",
-        "iii", user_id, room_id, user_id));
+int auction_join(long long room_id, long long user_id) {
+    return db_run("INSERT OR IGNORE INTO participations(item_id,user_id) "
+                  "SELECT i.id,? FROM items i JOIN rooms r ON i.room_id=r.id "
+                  "WHERE i.room_id=? AND i.status='LIVE' AND r.owner_user_id<>?",
+                  "iii", user_id, room_id, user_id);
 }
 
-/* Build the event from the exact row being committed. No socket output on rollback. */
-static json_object *commit_event(App *app, long long room, long long item,
-                                 const char *name, long long now, int extended) {
-    sqlite3 *db = app->db;
-    if (db_execute(db_prepare(db,
-        "UPDATE rooms SET version=version+1, status=CASE "
-        "WHEN NOT EXISTS(SELECT 1 FROM items WHERE room_id=rooms.id AND status IN ('LIVE','QUEUED')) "
-        "THEN 'FINISHED' WHEN EXISTS(SELECT 1 FROM items WHERE room_id=rooms.id AND status='LIVE') "
-        "THEN 'ACTIVE' ELSE status END WHERE id=?", "i", room)) < 0) return NULL;
-    sqlite3_stmt *stmt = db_prepare(db,
+/* Cập nhật phòng, đọc lại vật phẩm, COMMIT rồi gửi sự kiện cho cả phòng.
+ * Trả sự kiện đã gửi; NULL nếu lỗi (người gọi phải rollback). */
+static json_object *commit_and_notify(long long room_id, long long item_id, const char *name,
+                                      long long now, int extended) {
+    if (db_run("UPDATE rooms SET version=version+1, status=CASE "
+               "WHEN NOT EXISTS(SELECT 1 FROM items WHERE room_id=rooms.id AND status IN ('LIVE','QUEUED')) "
+               "THEN 'FINISHED' "
+               "WHEN EXISTS(SELECT 1 FROM items WHERE room_id=rooms.id AND status='LIVE') THEN 'ACTIVE' "
+               "ELSE status END WHERE id=?", "i", room_id)) return NULL;
+    json_object *event = db_one(
         "SELECT i.room_id,i.id AS item_id,i.title,i.status,i.started_at_ms,i.deadline_ms,"
         "i.current_price_vnd,i.leader_user_id,i.winner_user_id,i.final_price_vnd,i.finish_method,"
         "i.finished_at_ms,r.version,r.status AS room_status FROM items i JOIN rooms r ON i.room_id=r.id "
-        "WHERE i.id=?", "i", item);
-    json_object *msg = stmt && sqlite3_step(stmt) == SQLITE_ROW ? db_row(stmt) : NULL;
-    sqlite3_finalize(stmt);
-    if (!msg || sqlite3_exec(db, "COMMIT", NULL, NULL, NULL) != SQLITE_OK) {
-        json_object_put(msg);
+        "WHERE i.id=?", "i", item_id);
+    if (!event || db_run("COMMIT", "")) {
+        json_object_put(event);
         return NULL;
     }
-    app->next_auction_ms = 0;
-    json_object_object_add(msg, "event", json_object_new_string(name));
-    json_object_object_add(msg, "server_time_ms", json_object_new_int64(now));
-    json_object_object_add(msg, "extended", json_object_new_boolean(extended));
-    for (int i = 0; i < APP_CLIENT_MAX; i++) {
-        const Session *s = &app->sessions[i];
-        if (s->connected && s->room_id == room) app->emit(app->context, i, json_object_get(msg));
-    }
-    json_object *winner = NULL, *final_price = NULL;
-    json_object_object_get_ex(msg, "winner_user_id", &winner);
-    json_object_object_get_ex(msg, "final_price_vnd", &final_price);
+    auction_reschedule();
+    json_set_str(event, "event", name);
+    json_set_int(event, "server_time_ms", now);
+    json_object_object_add(event, "extended", json_object_new_boolean(extended));
+    for (int i = 0; i < CLIENT_MAX; i++)
+        if (sessions[i].connected && sessions[i].room_id == room_id) server_send(i, json_object_get(event));
     fprintf(stderr, "time_ms=%lld event=%s room_id=%lld item_id=%lld extended=%d "
-            "winner_user_id=%lld final_price_vnd=%lld\n", now, name, room, item, extended,
-            (long long)json_object_get_int64(winner), (long long)json_object_get_int64(final_price));
-    return msg;
+            "winner_user_id=%lld final_price_vnd=%lld\n", now, name, room_id, item_id, extended,
+            json_int(event, "winner_user_id"), json_int(event, "final_price_vnd"));
+    return event;
 }
 
-static int finish(sqlite3 *db, long long item, long long now, long long buyer) {
-    sqlite3_stmt *stmt;
-    if (buyer) {
-        stmt = db_prepare(db,
-            "UPDATE items SET status='SOLD',winner_user_id=?,final_price_vnd=buy_now_price_vnd,"
-            "finish_method='BUY_NOW',finished_at_ms=? WHERE id=? AND status IN ('LIVE','QUEUED')",
-            "iii", buyer, now, item);
-    } else {
-        stmt = db_prepare(db,
-            "UPDATE items SET status=CASE WHEN leader_user_id IS NULL THEN 'UNSOLD' ELSE 'SOLD' END,"
-            "winner_user_id=leader_user_id,final_price_vnd=CASE WHEN leader_user_id IS NOT NULL "
-            "THEN current_price_vnd END,finish_method='TIMEOUT',finished_at_ms=? "
-            "WHERE id=? AND status='LIVE' AND deadline_ms<=?", "iii", now, item, now);
-    }
-    return db_execute(stmt) == 0 && sqlite3_changes(db) == 1 ? 0 : -1;
+/* Chốt kết quả. buyer = 0 nghĩa là hết giờ: người dẫn đầu (nếu có) thắng. */
+static int finish_item(long long item_id, long long now, long long buyer) {
+    int failed = buyer
+        ? db_run("UPDATE items SET status='SOLD',winner_user_id=?,final_price_vnd=buy_now_price_vnd,"
+                 "finish_method='BUY_NOW',finished_at_ms=? WHERE id=? AND status IN ('LIVE','QUEUED')",
+                 "iii", buyer, now, item_id)
+        : db_run("UPDATE items SET status=CASE WHEN leader_user_id IS NULL THEN 'UNSOLD' ELSE 'SOLD' END,"
+                 "winner_user_id=leader_user_id,"
+                 "final_price_vnd=CASE WHEN leader_user_id IS NOT NULL THEN current_price_vnd END,"
+                 "finish_method='TIMEOUT',finished_at_ms=? "
+                 "WHERE id=? AND status='LIVE' AND deadline_ms<=?", "iii", now, item_id, now);
+    return failed || sqlite3_changes(db) != 1 ? -1 : 0;
 }
 
-static int timer_event(App *app, long long room, long long item, long long now,
-                       int queued, long long deadline) {
-    sqlite3 *db = app->db;
+/* Mở vật phẩm và ghi nhận những người đang ở trong phòng. */
+static int start_item(long long room_id, long long item_id, long long now) {
+    if (db_run("UPDATE items SET status='LIVE',current_price_vnd=starting_price_vnd,"
+               "started_at_ms=?,deadline_ms=?+duration_sec*1000 WHERE id=? AND status='QUEUED'",
+               "iii", now, now, item_id) || sqlite3_changes(db) != 1) return -1;
+    for (int i = 0; i < CLIENT_MAX; i++)
+        if (sessions[i].connected && sessions[i].room_id == room_id &&
+            auction_join(room_id, sessions[i].user_id)) return -1;
+    return 0;
+}
+
+/* Một việc đến giờ: mở, cảnh báo còn 30 giây, hoặc kết thúc. */
+static int timer_step(long long room_id, long long item_id, long long now, int queued, long long deadline) {
+    if (db_begin()) return -1;
     const char *name;
-    if (sqlite3_exec(db, "BEGIN IMMEDIATE", NULL, NULL, NULL) != SQLITE_OK) return -1;
+    int failed;
     if (queued) {
         name = "ITEM_STARTED";
-        if (db_execute(db_prepare(db,
-            "UPDATE items SET status='LIVE',current_price_vnd=starting_price_vnd,"
-            "started_at_ms=?,deadline_ms=?+duration_sec*1000 WHERE id=? AND status='QUEUED'",
-            "iii", now, now, item)) < 0 || sqlite3_changes(db) != 1) goto fail;
-        for (int i = 0; i < APP_CLIENT_MAX; i++) {
-            const Session *s = &app->sessions[i];
-            if (s->connected && s->room_id == room && auction_join(app, room, s->user_id) < 0) goto fail;
-        }
+        failed = start_item(room_id, item_id, now);
     } else if (now >= deadline) {
         name = "ITEM_FINISHED";
-        if (finish(db, item, now, 0) < 0) goto fail;
+        failed = finish_item(item_id, now, 0);
     } else {
         name = "TIME_WARNING";
-        if (db_execute(db_prepare(db, "UPDATE items SET warned=1 WHERE id=? AND status='LIVE' AND warned=0",
-                                  "i", item)) < 0 || sqlite3_changes(db) != 1) goto fail;
+        failed = db_run("UPDATE items SET warned=1 WHERE id=? AND status='LIVE' AND warned=0", "i", item_id) ||
+                 sqlite3_changes(db) != 1;
     }
-    json_object *event = commit_event(app, room, item, name, now, 0);
-    if (!event) goto fail;
+    json_object *event = failed ? NULL : commit_and_notify(room_id, item_id, name, now, 0);
+    if (!event) {
+        db_end(1);
+        return -1;
+    }
     json_object_put(event);
     return 0;
-fail:
-    sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
-    return -1;
 }
 
-/* Only the live item or the head of each idle room is eligible. Cache the
- * next wakeup until publication, a bid, a sale or a timer changes the schedule. */
-int auction_tick(App *app, long long now) {
-    while (now >= app->next_auction_ms) {
-        sqlite3_stmt *stmt = db_prepare(app->db,
-            "SELECT i.room_id,i.id,i.status='QUEUED',i.deadline_ms,"
+/* Xử lý mọi mốc thời gian đã đến. Mỗi phòng chỉ xét vật phẩm đầu hàng đợi. */
+int auction_tick(void) {
+    long long now = now_ms();
+    while (now >= next_due_ms) {
+        json_object *rows = db_rows(
+            "SELECT i.room_id,i.id,i.status='QUEUED' AS queued,i.deadline_ms,"
             "CASE WHEN i.status='QUEUED' THEN i.planned_start_at*1000 "
-            "WHEN i.warned THEN i.deadline_ms ELSE i.deadline_ms-? END AS due "
+            "     WHEN i.warned THEN i.deadline_ms ELSE i.deadline_ms-? END AS due "
             "FROM rooms r JOIN items i ON i.id=("
-            "SELECT id FROM items WHERE room_id=r.id AND status IN ('LIVE','QUEUED') "
-            "ORDER BY queue_position,id LIMIT 1) "
+            "  SELECT id FROM items WHERE room_id=r.id AND status IN ('LIVE','QUEUED') "
+            "  ORDER BY queue_position,id LIMIT 1) "
             "WHERE r.status IN ('PUBLISHED','ACTIVE') ORDER BY due,i.id LIMIT 1", "i", WARNING_MS);
-        if (!stmt) return -1;
-        int rc = sqlite3_step(stmt);
-        if (rc != SQLITE_ROW) {
-            sqlite3_finalize(stmt);
-            if (rc != SQLITE_DONE) return -1;
-            app->next_auction_ms = INT64_MAX;
-            break;
-        }
-        long long room = sqlite3_column_int64(stmt, 0), item = sqlite3_column_int64(stmt, 1);
-        int queued = sqlite3_column_int(stmt, 2);
-        long long deadline = sqlite3_column_int64(stmt, 3);
-        long long due = sqlite3_column_int64(stmt, 4);
-        sqlite3_finalize(stmt);
-        if (due > now) { app->next_auction_ms = due; break; }
-        if (timer_event(app, room, item, now, queued, deadline) < 0) return -1;
+        if (!rows) return -1;
+        json_object *next = json_object_array_get_idx(rows, 0);
+        int failed = 0;
+        if (!next) next_due_ms = LLONG_MAX;
+        else if (json_int(next, "due") > now) next_due_ms = json_int(next, "due");
+        else failed = timer_step(json_int(next, "room_id"), json_int(next, "id"), now,
+                                 (int)json_int(next, "queued"), json_int(next, "deadline_ms"));
+        json_object_put(rows);
+        if (failed) return -1;
     }
     return 0;
 }
 
-json_object *auction_order(App *app, const Session *session, json_object *id,
-                           long long item, long long amount, int buy) {
-    sqlite3 *db = app->db;
-    long long room = session->room_id, user = session->user_id;
-    if (!room) return protocol_error(id, "NOT_IN_ROOM");
-    if (item <= 0 || (!buy && amount < 0)) return protocol_error(id, "INVALID_REQUEST");
-    if (sqlite3_exec(db, "BEGIN IMMEDIATE", NULL, NULL, NULL) != SQLITE_OK)
-        return protocol_error(id, "DATABASE_ERROR");
-    const char *error = "DATABASE_ERROR";
-    sqlite3_stmt *stmt = db_prepare(db,
-        "SELECT r.owner_user_id,i.status='LIVE',i.status='QUEUED',i.deadline_ms,"
-        "coalesce(i.current_price_vnd,i.starting_price_vnd),i.buy_now_price_vnd "
+/* Kiểm tra và ghi một lượt đặt giá hoặc mua ngay, chưa commit. */
+static const char *apply_order(Session *s, long long item_id, long long amount, int buy,
+                               long long now, int *extended) {
+    json_object *item = db_one(
+        "SELECT r.owner_user_id,i.status,i.deadline_ms,i.buy_now_price_vnd,"
+        "coalesce(i.current_price_vnd,i.starting_price_vnd) AS price "
         "FROM items i JOIN rooms r ON r.id=i.room_id WHERE i.id=? AND r.id=? AND r.status<>'DRAFT'",
-        "ii", item, room);
-    if (!stmt) goto fail;
-    int rc = sqlite3_step(stmt);
-    if (rc != SQLITE_ROW) {
-        sqlite3_finalize(stmt);
-        if (rc == SQLITE_DONE) error = "NOT_FOUND";
-        goto fail;
+        "ii", item_id, s->room_id);
+    if (!item) return "NOT_FOUND";
+    long long owner = json_int(item, "owner_user_id"), price = json_int(item, "price");
+    long long deadline = json_int(item, "deadline_ms"), buy_price = json_int(item, "buy_now_price_vnd");
+    int live = !strcmp(json_str(item, "status"), "LIVE");
+    int queued = !strcmp(json_str(item, "status"), "QUEUED");
+    json_object_put(item);
+
+    if (owner == s->user_id) return "FORBIDDEN";
+    if ((!live && !queued) || (live && now >= deadline)) return "ITEM_FINISHED";
+    if (buy) {   /* mua ngay được cả khi vật phẩm còn chờ trong hàng đợi */
+        if (buy_price <= price) return "BUY_NOW_UNAVAILABLE";
+        if (finish_item(item_id, now, s->user_id) ||
+            db_run("INSERT OR IGNORE INTO participations(item_id,user_id) VALUES(?,?)", "ii",
+                   item_id, s->user_id)) return "DATABASE_ERROR";
+        return NULL;
     }
-    long long owner = sqlite3_column_int64(stmt, 0);
-    int live = sqlite3_column_int(stmt, 1), queued = sqlite3_column_int(stmt, 2);
-    long long deadline = sqlite3_column_int64(stmt, 3), price = sqlite3_column_int64(stmt, 4);
-    long long buy_price = sqlite3_column_int64(stmt, 5);
-    sqlite3_finalize(stmt);
-    long long now = auction_now(app);
-    if (owner == user) { error = "FORBIDDEN"; goto fail; }
-    if ((!live && !queued) || (live && now >= deadline)) { error = "ITEM_FINISHED"; goto fail; }
+    if (!live) return "ITEM_NOT_LIVE";
+    if (amount < price + MIN_STEP) return "BID_TOO_LOW";
+    *extended = deadline - now <= WARNING_MS;
+    if (*extended) deadline = now + WARNING_MS;   /* đặt lại còn 30 giây */
+    if (db_run("INSERT INTO bids(item_id,user_id,amount_vnd,created_at_ms) VALUES(?,?,?,?)", "iiii",
+               item_id, s->user_id, amount, now) ||
+        db_run("UPDATE items SET current_price_vnd=?,leader_user_id=?,deadline_ms=? "
+               "WHERE id=? AND status='LIVE'", "iiii", amount, s->user_id, deadline, item_id) ||
+        sqlite3_changes(db) != 1) return "DATABASE_ERROR";
+    return NULL;
+}
+
+static const char *order(Session *s, json_object *in, json_object **out, int buy) {
+    if (!s->room_id || (json_has(in, "room_id") && arg_number(in, "room_id", 1, LLONG_MAX) != s->room_id))
+        return "NOT_IN_ROOM";
+    long long item_id = arg_number(in, "item_id", 1, LLONG_MAX);
+    long long amount = buy ? 0 : arg_number(in, "amount_vnd", 0, PRICE_MAX);
+    if (item_id < 0 || amount < 0) return "INVALID_REQUEST";
+
+    if (db_begin()) return "DATABASE_ERROR";
+    long long now = now_ms();
     int extended = 0;
-    if (buy) {
-        if (buy_price <= price) { error = "BUY_NOW_UNAVAILABLE"; goto fail; }
-        if (finish(db, item, now, user) < 0 ||
-            db_execute(db_prepare(db, "INSERT OR IGNORE INTO participations(item_id,user_id) VALUES(?,?)",
-                                  "ii", item, user)) < 0) goto fail;
-    } else {
-        if (!live) { error = "ITEM_NOT_LIVE"; goto fail; }
-        if (amount < price + 10000) { error = "BID_TOO_LOW"; goto fail; }
-        extended = deadline - now <= WARNING_MS;
-        if (extended) deadline = now + WARNING_MS;
-        if (db_execute(db_prepare(db, "INSERT INTO bids(item_id,user_id,amount_vnd,created_at_ms) VALUES(?,?,?,?)",
-                                  "iiii", item, user, amount, now)) < 0 ||
-            db_execute(db_prepare(db, "UPDATE items SET current_price_vnd=?,leader_user_id=?,deadline_ms=? "
-                                  "WHERE id=? AND status='LIVE'", "iiii", amount, user, deadline, item)) < 0 ||
-            sqlite3_changes(db) != 1) goto fail;
+    const char *error = apply_order(s, item_id, amount, buy, now, &extended);
+    json_object *event = error ? NULL : commit_and_notify(s->room_id, item_id,
+                                                          buy ? "ITEM_FINISHED" : "BID_ACCEPTED", now, extended);
+    if (!event) {
+        db_end(1);
+        return error ? error : "DATABASE_ERROR";
     }
-    json_object *event = commit_event(app, room, item, buy ? "ITEM_FINISHED" : "BID_ACCEPTED", now, extended);
-    if (!event) goto fail;
-    /* A response is distinct from the unsolicited room event. */
-    json_object *data = json_object_new_object();
+    /* Phản hồi cho người đặt giống sự kiện, trừ trường "event". */
+    *out = json_object_new_object();
     json_object_object_foreach(event, key, value) {
-        if (strcmp(key, "event")) json_object_object_add(data, key, json_object_get(value));
+        if (strcmp(key, "event")) json_object_object_add(*out, key, json_object_get(value));
     }
     json_object_put(event);
-    return protocol_success(id, data);
-fail:
-    sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
-    return protocol_error(id, error);
+    return NULL;
+}
+
+const char *bid(Session *s, json_object *in, json_object **out) {
+    return order(s, in, out, 0);
+}
+
+const char *buy_now(Session *s, json_object *in, json_object **out) {
+    return order(s, in, out, 1);
 }

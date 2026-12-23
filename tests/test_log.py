@@ -68,7 +68,7 @@ class LogContentTests(AuctionFixture):
             peer.ok("ROOM_JOIN", room_id=room)
         carol.ok("ROOM_LEAVE")
         carol.ok("PASSWORD_CHANGE", old_password=PASSWORD, new_password=NEW_PASSWORD)
-        # Unknown user is refused before the hash worker (a "command" line); a wrong password goes through it.
+        # Unknown user and wrong password are refused the same way.
         unknown = self.peer().call("LOGIN", username="nobody", password="wrong-password-1")
         wrong = self.peer().call("LOGIN", username="owner", password="wrong-password-2")
         self.assertEqual((unknown["ok"], wrong["ok"]), (False, False))
@@ -147,14 +147,12 @@ class LogContentTests(AuctionFixture):
 
         # Authentication: ids by name, failure reason and no credentials.
         for command in ("REGISTER", "LOGIN"):
-            self.assertEqual(sorted(r["user_id"] for r in self.pick(event="auth_completed", command=command, result="OK")),
-                             sorted(ids.values()))
-        change, = self.pick(event="auth_completed", command="PASSWORD_CHANGE")
+            self.assertEqual(sorted(r["user_id"] for r in owner_lines(command)), sorted(ids.values()))
+        change, = self.pick(event="command", command="PASSWORD_CHANGE")
         self.assertEqual((change["user_id"], change["result"]), (ids["carol"], "OK"))
-        bad, = self.pick(event="auth_completed", command="LOGIN", result=wrong["error_code"])
-        self.assertEqual(bad["user_id"], 0)
-        early, = self.pick(event="command", command="LOGIN", result=unknown["error_code"])
-        self.assertEqual(early["user_id"], 0)
+        self.assertEqual(unknown["error_code"], wrong["error_code"])
+        refused_logins = self.pick(event="command", command="LOGIN", result=wrong["error_code"])
+        self.assertEqual([r["user_id"] for r in refused_logins], [0, 0])
 
         text = self.log_path.read_text(encoding="utf-8")
         with self.db() as db:

@@ -241,20 +241,6 @@ class Phase2Tests(AuctionFixture):
         self.assertEqual(sum(r["ok"] for r in replies), 1)
         self.assertEqual([r["error_code"] for r in replies if not r["ok"]], ["ALREADY_LOGGED_IN"])
 
-    def test_auth_queue_is_bounded_and_does_not_block_ping(self):
-        peers = [self.peer() for _ in range(32)]
-        for index, peer in enumerate(peers):
-            peer.sock.settimeout(10)
-            peer.sock.sendall(frame({"type": "REGISTER", "request_id": str(index),
-                                      "payload": {"username": f"queued_{index}", "password": PASSWORD}}))
-        healthy = self.peer()
-        started = time.monotonic()
-        self.assertEqual(healthy.ok("PING")["message"], "PONG")
-        self.assertLess(time.monotonic() - started, 1.5)
-        replies = [response(p.sock) for p in peers]
-        self.assertTrue(any(r.get("error_code") == "SERVER_BUSY" for r in replies))
-        self.assertTrue(all(r["ok"] or r.get("error_code") == "SERVER_BUSY" for r in replies))
-
     def test_disconnected_auth_never_authenticates_reused_slot(self):
         owner = self.peer("alice")
         owner.ok("LOGOUT")

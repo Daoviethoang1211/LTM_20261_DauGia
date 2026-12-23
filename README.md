@@ -60,17 +60,17 @@ Sau khi vào phòng bằng lựa chọn 6, dùng 15 để đặt giá và 16 đ�
 
 Mặc định dùng `127.0.0.1:5555`, CSDL `var/auction.db`. Có thể đổi bằng `make run PORT=5556 DB=var/demo.db` và `make demo PORT=5556`. `make run` ghi log nối thêm vào `var/server.log` (xem trực tiếp bằng `tail -f var/server.log`). Đổi file bằng `make run LOG=var/demo.log`; `make run LOG=` in log ra terminal như trước. Gọi trực tiếp `./build/server BIND PORT DB [LOG_PATH]`: bỏ `LOG_PATH` thì log ra stderr. Log chỉ nằm ở một nơi, không ghi trùng. Mỗi dòng ứng dụng có `time_ms`, lệnh hoặc sự kiện, slot, user, phòng, vật phẩm, kết quả và số tiền; không có mật khẩu, hash hay nội dung payload. Rời phòng do ngắt kết nối được ghi bằng `event=session_closed`.
 
-### GUI PyQt5 (Phase 5, đang làm)
+### GUI PyQt5
 
-`make` tạo thêm `build/libauction_client.so` từ `client_net`, `frame`, `protocol` và cầu nối `src/client_bridge.c`. `gui/bridge.py` gọi thư viện qua ctypes, `gui/network.py` cho một luồng mạng giữ kết nối và đẩy kết quả lên giao diện bằng Qt signal. Chạy Python trong Ubuntu/WSL, vì Python Windows không nạp được `.so` Linux.
+`make` tạo thêm `build/libauction_client.so` từ `src/client.c` và `src/protocol.c`. `gui/bridge.py` gọi thư viện qua ctypes, `gui/network.py` cho một luồng mạng giữ kết nối và đẩy kết quả lên giao diện bằng Qt signal. Chạy Python trong Ubuntu/WSL, vì Python Windows không nạp được `.so` Linux.
 
 ```bash
 sudo apt-get install -y python3-pyqt5
 make run                          # terminal 1
-python3 -m gui.dev_probe 127.0.0.1 5555   # màn thử: đăng nhập, vào phòng, xem event
+python3 -m gui.main 127.0.0.1 5555        # terminal 2, mỗi cửa sổ là một người dùng
 ```
 
-Cửa sổ thật cần WSLg. `make test` tự bỏ qua test PyQt5 khi chưa cài; test cầu nối ctypes luôn chạy.
+GUI hiện có đăng nhập/đăng ký, vào phòng theo ID, đặt giá, mua ngay, lịch sử và đổi mật khẩu; tạo phòng, quản lý vật phẩm và tìm kiếm dùng `./build/client`. Cửa sổ thật cần WSLg. `make test` tự bỏ qua test PyQt5 khi chưa cài; test cầu nối ctypes luôn chạy.
 
 Makefile lấy dependency qua `pkg-config`, không tải thư viện khi build. Môi trường kiểm chứng: json-c 0.18, SQLite 3.46.1 và libsodium 1.0.18. Trên môi trường này, chế độ strict của json-c từ chối ký tự UTF-8 trực tiếp. Module giao thức kiểm tra UTF-8 rồi chuyển Unicode thành JSON escape trong buffer tạm trước khi parse strict; nội dung gửi/nhận vẫn là UTF-8. json-c dùng MIT, libsodium dùng ISC, SQLite thuộc public domain; link từ gói Ubuntu, không vendor thư viện vào repo. Python chỉ dùng thư viện chuẩn để kiểm thử.
 
@@ -102,31 +102,29 @@ Mỗi client nhận JSON chứa PONG và ID tương ứng. Khởi động lại 
 
 | File | Trách nhiệm |
 | --- | --- |
-| `src/server.c` | Event loop, kết nối, buffer hữu hạn, backpressure, timeout, log. |
-| `src/frame.*` | Header độ dài dùng chung server và client. |
-| `src/protocol.*` | JSON, kiểm tra UTF-8/envelope, response và PING tương thích phase 1. |
-| `src/storage.*` | SQLite, foreign keys, transaction, migration qua `user_version`, hàm truy vấn dùng chung. |
-| `src/app.*` | Phiên, quyền, tài khoản, phòng/danh mục, snapshot và sự kiện thành viên. Chỉ event loop truy cập DB/phiên. |
-| `src/auction.*` | Lịch, bước giá, cảnh báo, mua ngay, transaction chốt kết quả và phát sự kiện. |
-| `src/queries.*` | Tìm vật phẩm, tổng hợp kết quả cá nhân và phân trang lịch sử đặt giá. |
-| `src/auth_worker.*` | Argon2id ngoài event loop, tối đa 16 yêu cầu auth chưa thu kết quả. |
-| `src/client_net.*` | Socket, framing, JSON request/response và callback event trong thư viện C dùng lại. |
-| `src/menu.c` | Menu giữ kết nối, nhập mật khẩu ẩn trên terminal, xem danh mục và nhận thông báo. |
-| `src/client_bridge.*` | API phẳng cho ctypes: handle mờ, JSON dạng chuỗi, hàm giải phóng chuỗi, ngắt chờ an toàn khi đóng. |
-| `gui/` | PyQt5: `bridge.py` (ctypes), `network.py` (luồng mạng và signal), `login.py` (đăng nhập, đăng ký, đổi mật khẩu), `history.py` (thống kê và các lần đặt giá của chính mình), `dev_probe.py` (màn thử ghép các màn trên). |
+| `src/server.c` | Vòng lặp `poll`, socket không chặn, buffer hữu hạn, timeout, log kết nối. |
+| `src/protocol.*` | Khung độ dài + JSON UTF-8, dùng chung server và client. |
+| `src/app.c` | Bảng lệnh, phiên đăng nhập, tài khoản (Argon2id), PING, log lệnh. |
+| `src/room.c` | Phòng, vật phẩm, tìm kiếm, thống kê và lịch sử. |
+| `src/auction.c` | Lịch mở món, đặt giá, cảnh báo 30 giây, mua ngay, chốt kết quả. |
+| `src/db.c` | SQLite: schema, nâng cấp qua `user_version`, transaction, hàm truy vấn ngắn. |
+| `src/server.h` | Khai báo dùng chung giữa các file server. |
+| `src/client.*` | Thư viện client: kết nối, gửi/nhận, `request_id`, bản JSON chuỗi cho ctypes. |
+| `src/menu.c` | Menu dòng lệnh theo bảng `ACTIONS`, ẩn mật khẩu, in thông báo khi đang chờ nhập. |
+| `gui/` | PyQt5: `main.py` (cửa sổ chính), `auction.py` (phòng đấu giá), `login.py` (đăng nhập, đăng ký, đổi mật khẩu), `history.py` (thống kê, lịch sử), `network.py` (luồng mạng và signal), `bridge.py` (ctypes). |
 | `tests/` | Kiểm thử TCP thật và menu C, CSDL tạm, tự khởi động/dừng server. `test_log.py` đối chiếu log với SQLite và kiểm tra không lộ mật khẩu/hash/nội dung; `test_bridge.py` và `test_gui_network.py` kiểm thử cầu nối C và các màn PyQt5. |
 
 Wire format, mã lỗi và giới hạn: [docs/protocol.md](docs/protocol.md).
 
-Chỉ luồng chính thay đổi SQLite và phiên. Một worker riêng băm và xác minh mật khẩu. Server xử lý từng lệnh đặt giá tuần tự, dùng đồng hồ monotonic khi đang chạy và lưu hạn chót dưới dạng Unix mili giây. Sau mỗi giao dịch thành công, cả phòng nhận cùng một sự kiện. Khi khởi động lại, món LIVE còn hạn được tiếp tục, món quá hạn được chốt một lần. Với món vẫn đang chờ đã tới lịch, thời lượng tính từ lúc mở thực tế.
+Chỉ luồng chính thay đổi SQLite và phiên. Băm và xác minh mật khẩu chạy ngay trong vòng lặp nên server dừng khoảng 0,1 giây mỗi lần. Server xử lý từng lệnh đặt giá tuần tự, dùng đồng hồ monotonic khi đang chạy và lưu hạn chót dưới dạng Unix mili giây. Sau mỗi giao dịch thành công, cả phòng nhận cùng một sự kiện. Khi khởi động lại, món LIVE còn hạn được tiếp tục, món quá hạn được chốt một lần. Với món vẫn đang chờ đã tới lịch, thời lượng tính từ lúc mở thực tế.
 
-Schema v3 gồm `server_starts`, `users`, `rooms`, `items`, `bids` và `participations`. Phiên đăng nhập và danh sách đang online chỉ nằm trong RAM. Thư viện `build/libauction_client.a` có API C tại `src/client_net.h` dùng được từ C++.
+Schema v3 gồm `server_starts`, `users`, `rooms`, `items`, `bids` và `participations`. Phiên đăng nhập và danh sách đang online chỉ nằm trong RAM. API của thư viện client nằm trong `src/client.h`.
 
 ## Nghiệm thu
 
 `make test`: 3 client đồng thời; frame chia/gộp; đọc response từng byte; tiếng Việt; JSON/UTF-8 sai; request sai; frame quá lớn/rỗng/tối đa; ngắt giữa frame; half-close; client chậm; timeout frame dở; client C; restart thường và kill đột ngột; rollback migration lỗi; từ chối schema tương lai. Test dùng cổng trống và CSDL tạm riêng, không sửa `var/auction.db`.
 
-Phase 2 thêm kiểm thử tài khoản/đổi mật khẩu, đăng nhập trùng/cạnh tranh, auth queue, kết nối bị tái sử dụng, ẩn nháp/phân quyền/khóa danh mục, thứ tự vật phẩm, snapshot/sự kiện, giới hạn một phòng, restart giữ danh mục, nâng cấp từ v1 và thao tác menu C không nhập JSON.
+Phase 2 thêm kiểm thử tài khoản/đổi mật khẩu, đăng nhập trùng/cạnh tranh, kết nối bị tái sử dụng, ẩn nháp/phân quyền/khóa danh mục, thứ tự vật phẩm, snapshot/sự kiện, giới hạn một phòng, restart giữ danh mục, nâng cấp từ v1 và thao tác menu C không nhập JSON.
 
 Phase 3 bổ sung [test đấu giá](tests/test_auction.py) cho timer thật, hai người cùng trả giá, quyền hoạt động trong phòng, mua ngay, chuyển món, rollback, restart, nâng cấp v2 và thao tác menu. Chạy riêng bằng `make && python3 -m unittest discover -s tests -p test_auction.py -v`. Một ca chờ đủ 30 giây để kiểm chứng server tự chốt mà không có request.
 
