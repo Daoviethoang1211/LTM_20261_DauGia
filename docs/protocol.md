@@ -45,7 +45,7 @@ Client phải xử lý được ID null. Khi mất kết nối, kết quả requ
 - Buffer nhận mỗi client: 65.540 byte; hàng đợi gửi: 262.160 byte. Tràn hàng đợi thì ngắt client.
 - Frame đang nhận hoặc output đang chờ không có tiến triển I/O trong 10 giây bị ngắt; kiểm tra mỗi 250 ms. Kết nối nhàn rỗi không có frame dở được giữ.
 - EOF giữa frame bỏ frame dở. Half-close phía gửi vẫn cho phép đọc các response đã xếp hàng.
-- Log stderr: UTC, loại sự kiện, file descriptor; không ghi payload. fd có thể tái sử dụng.
+- Log stderr, hoặc file nối thêm khi chạy `server BIND PORT DB LOG_PATH`: UTC, loại sự kiện, file descriptor; không ghi payload. fd có thể tái sử dụng. Dòng ứng dụng (`time_ms=...`) gắn với user/phòng/vật phẩm; `session_closed` ghi người dùng rời phòng vì mất kết nối.
 
 ## Lệnh tài khoản đã hỗ trợ
 

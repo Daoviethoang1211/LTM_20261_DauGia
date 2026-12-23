@@ -10,6 +10,7 @@ BIND ?= 127.0.0.1
 HOST ?= 127.0.0.1
 PORT ?= 5555
 DB ?= var/auction.db
+LOG ?= var/server.log
 
 .PHONY: all test clean run demo client
 all: build/server build/client build/libauction_client.a build/libauction_client.so
@@ -30,8 +31,8 @@ build/pic/%.o: src/%.c
 test: all
 	python3 -m unittest discover -s tests -p '*.py' -v
 run: all
-	@mkdir -p "$(dir $(DB))"
-	./build/server "$(BIND)" "$(PORT)" "$(DB)"
+	@mkdir -p "$(dir $(DB))" "$(dir $(LOG))"
+	./build/server "$(BIND)" "$(PORT)" "$(DB)" $(if $(LOG),"$(LOG)")
 demo: all
 	bash scripts/demo-clients.sh "$(HOST)" "$(PORT)"
 client: all

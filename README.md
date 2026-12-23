@@ -58,7 +58,7 @@ Sau khi vào phòng bằng lựa chọn 6, dùng 15 để đặt giá và 16 đ�
 
 **Lưu ý dữ liệu.** Server tự nâng cấp SQLite v1/v2 lên v3 trong transaction. Những phòng đã công bố có lịch cũ sẽ tự chạy khi server khởi động. Để demo riêng, dùng `make run DB=var/phase3-demo.db` thay cho `make run`.
 
-Mặc định dùng `127.0.0.1:5555`, CSDL `var/auction.db`. Có thể đổi bằng `make run PORT=5556 DB=var/demo.db` và `make demo PORT=5556`. `make run` in log ra stderr; có thể lưu bằng `make run 2>>var/server.log` sau khi tạo thư mục `var`.
+Mặc định dùng `127.0.0.1:5555`, CSDL `var/auction.db`. Có thể đổi bằng `make run PORT=5556 DB=var/demo.db` và `make demo PORT=5556`. `make run` ghi log nối thêm vào `var/server.log` (xem trực tiếp bằng `tail -f var/server.log`). Đổi file bằng `make run LOG=var/demo.log`; `make run LOG=` in log ra terminal như trước. Gọi trực tiếp `./build/server BIND PORT DB [LOG_PATH]`: bỏ `LOG_PATH` thì log ra stderr. Log chỉ nằm ở một nơi, không ghi trùng. Mỗi dòng ứng dụng có `time_ms`, lệnh hoặc sự kiện, slot, user, phòng, vật phẩm, kết quả và số tiền; không có mật khẩu, hash hay nội dung payload. Rời phòng do ngắt kết nối được ghi bằng `event=session_closed`.
 
 ### GUI PyQt5 (Phase 5, đang làm)
 
@@ -114,7 +114,7 @@ Mỗi client nhận JSON chứa PONG và ID tương ứng. Khởi động lại 
 | `src/menu.c` | Menu giữ kết nối, nhập mật khẩu ẩn trên terminal, xem danh mục và nhận thông báo. |
 | `src/client_bridge.*` | API phẳng cho ctypes: handle mờ, JSON dạng chuỗi, hàm giải phóng chuỗi, ngắt chờ an toàn khi đóng. |
 | `gui/` | PyQt5: `bridge.py` (ctypes), `network.py` (luồng mạng và signal), `login.py`, `dev_probe.py` (màn thử). |
-| `tests/` | Kiểm thử TCP thật và menu C, CSDL tạm, tự khởi động/dừng server. |
+| `tests/` | Kiểm thử TCP thật và menu C, CSDL tạm, tự khởi động/dừng server. `test_log.py` đối chiếu log với SQLite và kiểm tra không lộ mật khẩu/hash/nội dung; `test_bridge.py` và `test_gui_network.py` kiểm thử cầu nối C và các màn PyQt5. |
 
 Wire format, mã lỗi và giới hạn: [docs/protocol.md](docs/protocol.md).
 

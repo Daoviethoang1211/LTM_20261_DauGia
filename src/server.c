@@ -121,13 +121,22 @@ static int flush(Client *c) {
     return c->draining && !c->queued ? -1 : 0;
 }
 int main(int argc, char **argv) {
-    if (argc != 4) { fprintf(stderr, "usage: %s BIND_IPV4 PORT DB_PATH (port 0 chooses a free port)\n", argv[0]); return 1; }
+    if (argc != 4 && argc != 5) {
+        fprintf(stderr, "usage: %s BIND_IPV4 PORT DB_PATH [LOG_PATH] (port 0 chooses a free port; "
+                "without LOG_PATH the log goes to stderr)\n", argv[0]);
+        return 1;
+    }
     char *end;
     errno = 0;
     long port = strtol(argv[2], &end, 10);
     if (errno || end == argv[2] || *end || port < 0 || port > 65535) return 1;
     struct sockaddr_in address = {.sin_family = AF_INET, .sin_port = htons((uint16_t)port)};
     if (inet_pton(AF_INET, argv[1], &address.sin_addr) != 1) return 1;
+    /* The whole log (including storage errors below) goes to one append-only file, never both places. */
+    if (argc == 5) {
+        if (!freopen(argv[4], "a", stderr)) return 1;
+        setvbuf(stderr, NULL, _IOLBF, 0);
+    }
     signal(SIGINT, stop_server); signal(SIGTERM, stop_server); signal(SIGPIPE, SIG_IGN);
     sqlite3 *db = NULL;
     long long starts;

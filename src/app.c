@@ -137,6 +137,11 @@ void app_connect(App *app, int slot) {
     app->sessions[slot].generation = generation; app->sessions[slot].connected = 1;
 }
 void app_disconnect(App *app, int slot) {
+    const Session *s = &app->sessions[slot];
+    /* The socket-level "disconnect" line has only the fd; this ties the leave to a user and room. */
+    if (s->user_id)
+        fprintf(stderr, "time_ms=%lld event=session_closed slot=%d user_id=%lld room_id=%lld\n",
+                auction_now(app), slot, s->user_id, s->room_id);
     leave(app, slot);
     app->sessions[slot].connected = 0;
     app->sessions[slot].user_id = 0;
