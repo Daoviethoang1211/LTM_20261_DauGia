@@ -8,7 +8,6 @@ ERRORS = {
     "USERNAME_TAKEN": "Tên đăng nhập đã có người dùng.",
     "ALREADY_AUTHENTICATED": "Kết nối này đã đăng nhập.",
     "INVALID_REQUEST": "Tên 3–32 ký tự a-z, 0-9, _; mật khẩu 8–128 byte.",
-    "SERVER_BUSY": "Server đang bận, thử lại sau.",
     "AUTH_REQUIRED": "Cần đăng nhập trước.",
     "DATABASE_ERROR": "Lỗi cơ sở dữ liệu trên server.",
 }
@@ -48,6 +47,12 @@ class LoginWidget(QWidget):
         network.disconnected.connect(self._on_disconnected)
         self._set_enabled(network.is_running())
 
+    def reset(self):
+        """Xoá tài khoản và mật khẩu đã gõ. Giữ dòng trạng thái, ví dụ lý do mất kết nối."""
+        self._pending.clear()
+        self.username.clear()
+        self.password.clear()
+
     def _set_enabled(self, enabled):
         self.login_button.setEnabled(enabled and not self._pending)
         self.register_button.setEnabled(enabled and not self._pending)
@@ -77,6 +82,7 @@ class LoginWidget(QWidget):
 
     def _on_disconnected(self, reason):
         self._pending.clear()
+        self.password.clear()
         self._set_enabled(False)
         self.status.setText(f"Mất kết nối: {reason}")
 
@@ -130,14 +136,24 @@ class PasswordChangeWidget(QWidget):
         self._token = None
         self.button.setEnabled(True)
         if response["ok"]:
-            for field in (self.old, self.new, self.confirm):
-                field.clear()
+            self._clear_fields()
             self.status.setText("Đã đổi mật khẩu.")
             self.changed.emit()
         else:
             self.status.setText(self.ERRORS.get(response.get("error_code")) or error_text(response))
 
-    def _on_disconnected(self, reason):
+    def reset(self):
         self._token = None
+        self._clear_fields()
+        self.status.setText("")
+
+    def _clear_fields(self):
+        for field in (self.old, self.new, self.confirm):
+            field.clear()
+
+    def _on_disconnected(self, reason):
+        unknown = " Chưa biết mật khẩu đã đổi hay chưa, hãy đăng nhập lại để kiểm tra."
+        self.status.setText(f"Mất kết nối: {reason}." + (unknown if self._token is not None else ""))
+        self._token = None
+        self._clear_fields()
         self.button.setEnabled(False)
-        self.status.setText(f"Mất kết nối: {reason}. Chưa biết mật khẩu đã đổi hay chưa, hãy đăng nhập lại để kiểm tra.")

@@ -4,6 +4,7 @@ Server chỉ dùng tài khoản của phiên TCP, màn này không gửi user_id
 """
 from datetime import datetime
 
+from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import (QAbstractItemView, QHBoxLayout, QLabel, QPushButton, QTableWidget,
                              QTableWidgetItem, QVBoxLayout, QWidget)
 
@@ -65,6 +66,7 @@ class HistoryWidget(QWidget):
         self.following = QPushButton("Trang sau")
         self.page = QLabel()
         self.bids_title = QLabel("Chọn một món ở bảng trên để xem các lần mình đã đặt giá.")
+        self.bids_title.setTextFormat(Qt.PlainText)  # tên vật phẩm do người khác đặt
         self.bids_table = read_only_table(["Thời điểm", "Số tiền"])
         self.more = QPushButton("Xem thêm")
         self.status = QLabel()
@@ -88,19 +90,36 @@ class HistoryWidget(QWidget):
         self._sync()
 
     def refresh(self):
+        self._clear_bids()
+        self._load(0, [])
+
+    def reset(self):
+        """Quên mọi dữ liệu của tài khoản đang xem, kể cả yêu cầu đang chờ phản hồi."""
+        self._history_token = self._pending = None
+        self._rows, self._offset, self._back, self._next = [], 0, [], None
+        self._item, self._title = None, ""
+        self._clear_bids()
+        self.table.setRowCount(0)
+        self.summary.setText("Chưa tải.")
+        self.page.setText("")
+        self.status.setText("")
+        self._sync()
+
+    def _clear_bids(self):
         self._bids, self._bids_next, self._bids_token = [], None, None
         self.bids_title.setText("Chọn một món ở bảng trên để xem các lần mình đã đặt giá.")
         self._show_bids()
-        self._load(0, [])
 
     def _load(self, offset, back):
+        if not self._online:
+            return
         self._pending = (offset, back)
         self._history_token = self.network.request("HISTORY_GET", {"offset": offset})
         self.status.setText("Đang tải…")
         self._sync()
 
     def _pick(self, row, _column):
-        if row >= len(self._rows):
+        if not self._online or row >= len(self._rows):
             return
         self._title = self._rows[row]["title"]
         self._bids, self._bids_next = [], None
@@ -109,6 +128,8 @@ class HistoryWidget(QWidget):
         self._load_bids(0)
 
     def _load_bids(self, offset):
+        if not self._online:
+            return
         self._bids_token = self.network.request("HISTORY_GET", {"item_id": self._item, "offset": offset})
         self.status.setText("Đang tải…")
         self._sync()
@@ -133,6 +154,7 @@ class HistoryWidget(QWidget):
 
     def _show_page(self, data):
         self._offset, self._back = self._pending
+        self._clear_bids()  # chi tiết giá thuộc về trang vừa rời
         self._rows, self._next = data["history"], data["next_offset"]
         self.summary.setText(summary_text(data["summary"]))
         fill(self.table, [(r["title"], r["room_name"], OUTCOMES.get(r["outcome"], r["outcome"]), r["bid_count"],
@@ -153,6 +175,8 @@ class HistoryWidget(QWidget):
 
     def _sync(self):
         online, idle = self._online, self._history_token is None
+        self.table.setEnabled(online)
+        self.bids_table.setEnabled(online)
         self.refresh_button.setEnabled(online and idle)
         self.previous.setEnabled(online and idle and bool(self._back))
         self.following.setEnabled(online and idle and self._next is not None)
@@ -165,6 +189,5 @@ class HistoryWidget(QWidget):
     def _on_disconnected(self, reason):
         # is_running() can still be True while this signal is delivered, so keep our own flag.
         self._online = False
-        self._history_token = self._bids_token = None
+        self.reset()
         self.status.setText(f"Mất kết nối: {reason}")
-        self._sync()
