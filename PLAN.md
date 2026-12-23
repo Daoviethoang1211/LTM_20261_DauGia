@@ -1,5 +1,7 @@
 # Kế hoạch project: Ứng dụng đấu giá trực tuyến
 
+> **Tiến độ 23/12/2026.** Đã triển khai Phase 3 và chạy đạt 37 kiểm thử tích hợp. Xem [kịch bản demo](docs/phase3.md) và [giao thức đang chạy](docs/protocol.md). Gia hạn được gửi cùng BID_ACCEPTED qua trường `extended`. Mua ngay hỗ trợ cả vật phẩm đã công bố đang chờ. Khi restart, giữ hạn đã lưu và chốt món hết hạn. Lưu người tham gia theo từng món, gồm khách xem khi đang LIVE và người mua ngay. Kế tiếp làm tìm kiếm, lịch sử cá nhân và GUI. Nội dung bên dưới là thiết kế ban đầu.
+
 ## 1. Căn cứ và mục tiêu
 
 - Đề bài: mục 3 “Xây dựng ứng dụng đấu giá trực tuyến” và rubric người dùng cung cấp.

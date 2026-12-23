@@ -16,6 +16,7 @@ typedef void (*AppEmit)(void *context, int slot, json_object *value);
 typedef struct {
     sqlite3 *db;
     AuthWorker auth;
+    long long clock_offset_ms, next_auction_ms;
     Session sessions[APP_CLIENT_MAX];
     AppEmit emit;
     void *context;

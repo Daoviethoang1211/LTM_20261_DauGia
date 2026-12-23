@@ -50,7 +50,7 @@ class Peer:
         return self.ok("LOGIN", username=username, password=PASSWORD)
 
 
-class Phase2Tests(unittest.TestCase):
+class AuctionFixture(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory(prefix="ltm-phase2-")
         self.server = Server(self.directory.name)
@@ -90,6 +90,8 @@ class Phase2Tests(unittest.TestCase):
         self.assertFalse(reply["ok"], reply)
         self.assertEqual(reply["error_code"], code)
 
+
+class Phase2Tests(AuctionFixture):
     def test_accounts_password_change_and_duplicate_login(self):
         first = self.peer()
         self.denied(first, "ROOM_LIST", "AUTH_REQUIRED")
@@ -225,7 +227,7 @@ class Phase2Tests(unittest.TestCase):
             server = Server(directory)
             server.close()
             with contextlib.closing(sqlite3.connect(path)) as db:
-                self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 2)
+                self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 3)
                 self.assertEqual(db.execute("SELECT started_at FROM server_starts WHERE id=7").fetchone()[0], "old")
 
     def test_two_simultaneous_logins_only_one_wins(self):

@@ -11,7 +11,7 @@ DB ?= var/auction.db
 
 .PHONY: all test clean run demo client
 all: build/server build/client build/libauction_client.a
-build/server: build/server.o build/storage.o build/app.o build/auth_worker.o $(COMMON)
+build/server: build/server.o build/storage.o build/app.o build/auction.o build/auth_worker.o $(COMMON)
 	$(CC) $(CFLAGS) $^ $(LDLIBS) -o $@
 build/libauction_client.a: build/client_net.o $(COMMON)
 	$(AR) rcs $@ $^

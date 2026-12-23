@@ -2,6 +2,7 @@
 #include "protocol.h"
 #include "storage.h"
 #include "app.h"
+#include "auction.h"
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -152,6 +153,8 @@ int main(int argc, char **argv) {
     result = 0;
     while (!stopped) {
         app_collect(&app);
+        int timer_error = auction_tick(&app, auction_now(&app)) < 0;
+        if (timer_error) log_event("auction_timer_error", listener);
         for (int i = 0; i < CLIENT_MAX; i++) {
             Client *c = &clients[i];
             if (c->fd < 0) continue;
@@ -162,7 +165,7 @@ int main(int argc, char **argv) {
             fds[i+1].fd = clients[i].fd;
             fds[i+1].events = (clients[i].draining || app.sessions[i].pending ? 0 : POLLIN) | (clients[i].queued ? POLLOUT : 0);
         }
-        int ready = poll(fds, CLIENT_MAX + 1, 250);
+        int ready = poll(fds, CLIENT_MAX + 1, timer_error ? 250 : auction_timeout(&app));
         if (ready < 0) { if (errno == EINTR) continue; perror("poll"); result = 1; break; }
         /* Process existing clients before accepting into vacant slots. */
         for (int i = 0; i < CLIENT_MAX; i++) {

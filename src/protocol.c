@@ -104,8 +104,7 @@ json_object *protocol_success(json_object *id, json_object *data) {
     json_object_object_add(reply, "data", data);
     return reply;
 }
-json_object *protocol_handle(const unsigned char *body, size_t length, long long starts) {
-    json_object *request = protocol_parse(body, length);
+json_object *protocol_validate_or_ping(json_object *request, long long starts) {
     if (!request) return protocol_error(NULL, "INVALID_JSON");
     json_object *id = NULL, *type = NULL, *payload = NULL, *reply;
     json_object_object_get_ex(request, "request_id", &id);
@@ -120,7 +119,7 @@ json_object *protocol_handle(const unsigned char *body, size_t length, long long
                !json_object_is_type(payload, json_type_object)) {
         reply = protocol_error(id, "INVALID_REQUEST");
     } else if (strcmp(json_object_get_string(type), "PING") != 0) {
-        reply = protocol_error(id, "UNKNOWN_COMMAND");
+        return NULL;
     } else {
         reply = json_object_new_object();
         json_object *data = json_object_new_object();
@@ -131,6 +130,5 @@ json_object *protocol_handle(const unsigned char *body, size_t length, long long
         json_object_object_add(data, "server_start_count", json_object_new_int64(starts));
         json_object_object_add(reply, "data", data);
     }
-    json_object_put(request);
     return reply;
 }

@@ -1,48 +1,17 @@
 #include "app.h"
 #include "protocol.h"
-#include <stdarg.h>
+#include "storage.h"
+#include "auction.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
 
-static sqlite3_stmt *prepare(App *app, const char *sql, const char *format, ...) {
-    sqlite3_stmt *stmt = NULL;
-    if (sqlite3_prepare_v2(app->db, sql, -1, &stmt, NULL) != SQLITE_OK) return NULL;
-    va_list args;
-    va_start(args, format);
-    for (int i = 0; format[i]; i++) {
-        int rc = format[i] == 's'
-            ? sqlite3_bind_text(stmt, i + 1, va_arg(args, const char *), -1, SQLITE_TRANSIENT)
-            : sqlite3_bind_int64(stmt, i + 1, va_arg(args, long long));
-        if (rc != SQLITE_OK) { sqlite3_finalize(stmt); stmt = NULL; break; }
-    }
-    va_end(args);
-    return stmt;
-}
-static int execute(sqlite3_stmt *stmt) {
-    if (!stmt) return -1;
-    int rc = sqlite3_step(stmt);
-    sqlite3_finalize(stmt);
-    return rc == SQLITE_DONE ? 0 : -1;
-}
-static json_object *row(sqlite3_stmt *stmt) {
-    json_object *value = json_object_new_object();
-    for (int i = 0; i < sqlite3_column_count(stmt); i++) {
-        json_object *field = NULL;
-        if (sqlite3_column_type(stmt, i) == SQLITE_INTEGER)
-            field = json_object_new_int64(sqlite3_column_int64(stmt, i));
-        else if (sqlite3_column_type(stmt, i) != SQLITE_NULL)
-            field = json_object_new_string((const char *)sqlite3_column_text(stmt, i));
-        json_object_object_add(value, sqlite3_column_name(stmt, i), field);
-    }
-    return value;
-}
 static json_object *rows(sqlite3_stmt *stmt) {
     if (!stmt) return NULL;
     json_object *array = json_object_new_array();
     int rc;
-    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) json_object_array_add(array, row(stmt));
+    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) json_object_array_add(array, db_row(stmt));
     sqlite3_finalize(stmt);
     if (rc != SQLITE_DONE) { json_object_put(array); return NULL; }
     return array;
@@ -81,9 +50,9 @@ static json_object *database_error(App *app, json_object *id) {
     return error(id, "DATABASE_ERROR");
 }
 static json_object *room_get(App *app, long long id) {
-    sqlite3_stmt *stmt = prepare(app, "SELECT id,owner_user_id,name,description,status,version,published_at FROM rooms WHERE id=?", "i", id);
+    sqlite3_stmt *stmt = db_prepare(app->db, "SELECT id,owner_user_id,name,description,status,version,published_at FROM rooms WHERE id=?", "i", id);
     if (!stmt) return NULL;
-    json_object *room = sqlite3_step(stmt) == SQLITE_ROW ? row(stmt) : NULL;
+    json_object *room = sqlite3_step(stmt) == SQLITE_ROW ? db_row(stmt) : NULL;
     sqlite3_finalize(stmt);
     return room;
 }
@@ -92,7 +61,9 @@ static int visible(Session *session, json_object *room) {
         strcmp(json_object_get_string(get(room, "status")), "DRAFT") != 0);
 }
 static json_object *items_get(App *app, long long room_id) {
-    return rows(prepare(app, "SELECT id,room_id,title,description,starting_price_vnd,buy_now_price_vnd,planned_start_at,duration_sec,queue_position,status FROM items WHERE room_id=? ORDER BY queue_position,id", "i", room_id));
+    return rows(db_prepare(app->db, "SELECT id,room_id,title,description,starting_price_vnd,buy_now_price_vnd,planned_start_at,duration_sec,queue_position,status,"
+        "started_at_ms,deadline_ms,current_price_vnd,leader_user_id,winner_user_id,final_price_vnd,"
+        "finish_method,finished_at_ms FROM items WHERE room_id=? ORDER BY queue_position,id", "i", room_id));
 }
 static json_object *members_get(App *app, long long room_id) {
     json_object *members = json_object_new_array();
@@ -111,18 +82,19 @@ static json_object *snapshot(App *app, long long room_id) {
     json_object *room = room_get(app, room_id), *items = items_get(app, room_id);
     if (!room || !items) { json_object_put(room); json_object_put(items); return NULL; }
     json_object *data = json_object_new_object();
+    json_object_object_add(data, "server_time_ms", json_object_new_int64(auction_now(app)));
     json_object_object_add(data, "room", room);
     json_object_object_add(data, "items", items);
     json_object_object_add(data, "members", members_get(app, room_id));
     return data;
 }
 static int bump(App *app, long long room_id) {
-    return execute(prepare(app, "UPDATE rooms SET version=version+1 WHERE id=?", "i", room_id));
+    return db_execute(db_prepare(app->db, "UPDATE rooms SET version=version+1 WHERE id=?", "i", room_id));
 }
 static int mutate_item(App *app, sqlite3_stmt *stmt, long long room_id) {
     if (!stmt) return -1;
     if (sqlite3_exec(app->db, "BEGIN IMMEDIATE", NULL, NULL, NULL) != SQLITE_OK) { sqlite3_finalize(stmt); return -1; }
-    int failed = execute(stmt) < 0;
+    int failed = db_execute(stmt) < 0;
     if (!failed) failed = bump(app, room_id) < 0;
     if (!failed) failed = sqlite3_exec(app->db, "COMMIT", NULL, NULL, NULL) != SQLITE_OK;
     if (failed) sqlite3_exec(app->db, "ROLLBACK", NULL, NULL, NULL);
@@ -153,6 +125,7 @@ static void leave(App *app, int slot) {
 }
 int app_start(App *app, sqlite3 *db, AppEmit emit, void *context) {
     memset(app, 0, sizeof *app); app->db = db; app->emit = emit; app->context = context;
+    auction_clock_init(app);
     return auth_worker_start(&app->auth);
 }
 void app_stop(App *app) { auth_worker_stop(&app->auth); }
@@ -183,7 +156,7 @@ static json_object *auth_begin(App *app, int slot, json_object *id, const char *
     strcpy(job->request_id, json_object_get_string(id)); strcpy(job->username, username);
     strcpy(job->password, password);
     if (change) strcpy(job->new_password, new_password);
-    sqlite3_stmt *stmt = prepare(app, "SELECT id,password_hash FROM users WHERE username=?", "s", username);
+    sqlite3_stmt *stmt = db_prepare(app->db, "SELECT id,password_hash FROM users WHERE username=?", "s", username);
     if (!stmt) { auth_job_free(job); return database_error(app, id); }
     int rc = sqlite3_step(stmt);
     if (rc == SQLITE_ROW) {
@@ -210,15 +183,15 @@ void app_collect(App *app) {
         json_object *id = json_object_new_string(job->request_id), *reply = NULL;
         if (!job->ok) reply = error(id, job->operation == AUTH_REGISTER ? "INTERNAL_ERROR" : "INVALID_CREDENTIALS");
         else if (job->operation == AUTH_REGISTER) {
-            sqlite3_stmt *stmt = prepare(app, "INSERT INTO users(username,password_hash) VALUES(?,?)", "ss", job->username, job->hash);
-            if (execute(stmt) < 0) reply = error(id, sqlite3_errcode(app->db) == SQLITE_CONSTRAINT ? "USERNAME_TAKEN" : "DATABASE_ERROR");
+            sqlite3_stmt *stmt = db_prepare(app->db, "INSERT INTO users(username,password_hash) VALUES(?,?)", "ss", job->username, job->hash);
+            if (db_execute(stmt) < 0) reply = error(id, sqlite3_errcode(app->db) == SQLITE_CONSTRAINT ? "USERNAME_TAKEN" : "DATABASE_ERROR");
             else {
                 json_object *data = json_object_new_object();
                 json_object_object_add(data, "user_id", json_object_new_int64(sqlite3_last_insert_rowid(app->db)));
                 reply = protocol_success(id, data);
             }
         } else if (job->operation == AUTH_PASSWORD) {
-            if (execute(prepare(app, "UPDATE users SET password_hash=? WHERE id=?", "si", job->hash, s->user_id)) < 0)
+            if (db_execute(db_prepare(app->db, "UPDATE users SET password_hash=? WHERE id=?", "si", job->hash, s->user_id)) < 0)
                 reply = database_error(app, id);
             else reply = empty_success(id);
         } else {
@@ -228,7 +201,7 @@ void app_collect(App *app) {
             if (active) reply = error(id, "ALREADY_LOGGED_IN");
             else {
                 /* A password may have changed while this verification was queued. */
-                sqlite3_stmt *stmt = prepare(app, "SELECT password_hash FROM users WHERE id=?", "i", job->user_id);
+                sqlite3_stmt *stmt = db_prepare(app->db, "SELECT password_hash FROM users WHERE id=?", "i", job->user_id);
                 int current = stmt && sqlite3_step(stmt) == SQLITE_ROW && strcmp((const char *)sqlite3_column_text(stmt, 0), job->hash) == 0;
                 sqlite3_finalize(stmt);
                 if (!current) reply = error(id, "INVALID_CREDENTIALS");
@@ -241,7 +214,13 @@ void app_collect(App *app) {
                 }
             }
         }
-        fprintf(stderr, "event=auth_completed slot=%d user_id=%lld ok=%d\n", job->slot, s->user_id, json_object_get_boolean(get(reply, "ok")));
+        const char *reason = json_object_get_string(get(reply, "error_code"));
+        fprintf(stderr, "time_ms=%lld event=auth_completed command=%s slot=%d user_id=%lld result=%s\n",
+                auction_now(app), job->operation == AUTH_LOGIN ? "LOGIN" :
+                job->operation == AUTH_REGISTER ? "REGISTER" : "PASSWORD_CHANGE", job->slot,
+                job->operation == AUTH_REGISTER && !reason ?
+                (long long)json_object_get_int64(get(get(reply, "data"), "user_id")) : s->user_id,
+                reason ? reason : "OK");
         app->emit(app->context, job->slot, reply);
         json_object_put(id); auth_job_free(job);
     }
@@ -252,7 +231,7 @@ static json_object *room_command(App *app, int slot, json_object *id, const char
     if (!strcmp(command, "ROOM_CREATE")) {
         const char *name = text(payload, "name", 1, 120), *description = text(payload, "description", 0, 512);
         if (!name || !description) return error(id, "INVALID_REQUEST");
-        if (execute(prepare(app, "INSERT INTO rooms(owner_user_id,name,description) VALUES(?,?,?)", "iss", s->user_id, name, description)) < 0)
+        if (db_execute(db_prepare(app->db, "INSERT INTO rooms(owner_user_id,name,description) VALUES(?,?,?)", "iss", s->user_id, name, description)) < 0)
             return database_error(app, id);
         json_object *data = room_get(app, sqlite3_last_insert_rowid(app->db));
         return data ? protocol_success(id, data) : database_error(app, id);
@@ -260,7 +239,7 @@ static json_object *room_command(App *app, int slot, json_object *id, const char
     if (!strcmp(command, "ROOM_LIST")) {
         long long offset = get(payload, "offset") ? number(payload, "offset", 0, 1000000) : 0;
         if (offset < 0) return error(id, "INVALID_REQUEST");
-        json_object *array = rows(prepare(app, "SELECT id,owner_user_id,name,description,status,version,published_at FROM rooms WHERE owner_user_id=? OR status<>'DRAFT' ORDER BY id LIMIT 20 OFFSET ?", "ii", s->user_id, offset));
+        json_object *array = rows(db_prepare(app->db, "SELECT id,owner_user_id,name,description,status,version,published_at FROM rooms WHERE owner_user_id=? OR status<>'DRAFT' ORDER BY id LIMIT 20 OFFSET ?", "ii", s->user_id, offset));
         if (!array) return database_error(app, id);
         json_object *data = json_object_new_object();
         json_object_object_add(data, "next_offset", json_object_array_length(array) == 20 ? json_object_new_int64(offset + 20) : NULL);
@@ -281,7 +260,7 @@ static json_object *room_command(App *app, int slot, json_object *id, const char
         json_object *items = items_get(app, room_id);
         if (!items) return database_error(app, id);
         size_t count = json_object_array_length(items);
-        long long previous = 0, now = (long long)time(NULL);
+        long long previous = 0, now = auction_now(app) / 1000;
         int valid = count > 0;
         for (size_t i = 0; i < count; i++) {
             json_object *item = json_object_array_get_idx(items, i);
@@ -291,15 +270,22 @@ static json_object *room_command(App *app, int slot, json_object *id, const char
         }
         json_object_put(items);
         if (!valid) return error(id, "INVALID_CATALOG");
-        if (execute(prepare(app, "UPDATE rooms SET status='PUBLISHED',published_at=?,version=version+1 WHERE id=? AND status='DRAFT'", "ii", now, room_id)) < 0)
+        if (db_execute(db_prepare(app->db, "UPDATE rooms SET status='PUBLISHED',published_at=?,version=version+1 WHERE id=? AND status='DRAFT'", "ii", now, room_id)) < 0)
             return database_error(app, id);
+        app->next_auction_ms = 0;
         json_object *data = snapshot(app, room_id);
         return data ? protocol_success(id, data) : database_error(app, id);
     }
     if (!strcmp(command, "ROOM_JOIN")) {
         if (s->room_id && s->room_id != room_id) return error(id, "ALREADY_IN_ROOM");
         if (s->room_id != room_id) {
-            if (bump(app, room_id) < 0) return database_error(app, id);
+            if (sqlite3_exec(app->db, "BEGIN IMMEDIATE", NULL, NULL, NULL) != SQLITE_OK)
+                return database_error(app, id);
+            if (bump(app, room_id) < 0 || auction_join(app, room_id, s->user_id) < 0 ||
+                sqlite3_exec(app->db, "COMMIT", NULL, NULL, NULL) != SQLITE_OK) {
+                sqlite3_exec(app->db, "ROLLBACK", NULL, NULL, NULL);
+                return database_error(app, id);
+            }
             s->room_id = room_id;
             membership_event(app, slot, room_id, "MEMBER_JOINED");
         }
@@ -321,6 +307,7 @@ static json_object *item_command(App *app, int slot, json_object *id, const char
     if (!items) return database_error(app, id);
     if (!strcmp(command, "ITEM_LIST")) {
         json_object *data = json_object_new_object(); json_object_object_add(data, "items", items);
+        json_object_object_add(data, "server_time_ms", json_object_new_int64(auction_now(app)));
         return protocol_success(id, data);
     }
     size_t count = json_object_array_length(items);
@@ -342,7 +329,7 @@ static json_object *item_command(App *app, int slot, json_object *id, const char
         if (sqlite3_exec(app->db, "BEGIN IMMEDIATE", NULL, NULL, NULL) != SQLITE_OK) return database_error(app, id);
         int failed = 0;
         for (size_t i = 0; i < count && !failed; i++)
-            failed = execute(prepare(app, "UPDATE items SET queue_position=? WHERE id=? AND room_id=?", "iii", (long long)i + 1, (long long)json_object_get_int64(json_object_array_get_idx(order, i)), room_id)) < 0;
+            failed = db_execute(db_prepare(app->db, "UPDATE items SET queue_position=? WHERE id=? AND room_id=?", "iii", (long long)i + 1, (long long)json_object_get_int64(json_object_array_get_idx(order, i)), room_id)) < 0;
         if (!failed) failed = bump(app, room_id) < 0;
         if (!failed) failed = sqlite3_exec(app->db, "COMMIT", NULL, NULL, NULL) != SQLITE_OK;
         if (failed) { sqlite3_exec(app->db, "ROLLBACK", NULL, NULL, NULL); return database_error(app, id); }
@@ -360,7 +347,7 @@ static json_object *item_command(App *app, int slot, json_object *id, const char
     }
     json_object_put(items);
     if (!strcmp(command, "ITEM_DELETE")) {
-        if (mutate_item(app, prepare(app, "DELETE FROM items WHERE id=? AND room_id=?", "ii", item_id, room_id), room_id) < 0)
+        if (mutate_item(app, db_prepare(app->db, "DELETE FROM items WHERE id=? AND room_id=?", "ii", item_id, room_id), room_id) < 0)
             return database_error(app, id);
         return empty_success(id);
     }
@@ -371,9 +358,9 @@ static json_object *item_command(App *app, int slot, json_object *id, const char
     long long duration = number(payload, "duration_sec", 30, 86400);
     if (!title || !description || start < 0 || buy <= start || planned < 0 || duration < 0) return error(id, "INVALID_REQUEST");
     sqlite3_stmt *stmt;
-    if (!item_id) stmt = prepare(app, "INSERT INTO items(room_id,title,description,starting_price_vnd,buy_now_price_vnd,planned_start_at,duration_sec,queue_position) VALUES(?,?,?,?,?,?,?,?)",
+    if (!item_id) stmt = db_prepare(app->db, "INSERT INTO items(room_id,title,description,starting_price_vnd,buy_now_price_vnd,planned_start_at,duration_sec,queue_position) VALUES(?,?,?,?,?,?,?,?)",
         "issiiiii", room_id, title, description, start, buy, planned, duration, next_position);
-    else stmt = prepare(app, "UPDATE items SET title=?,description=?,starting_price_vnd=?,buy_now_price_vnd=?,planned_start_at=?,duration_sec=? WHERE id=? AND room_id=?",
+    else stmt = db_prepare(app->db, "UPDATE items SET title=?,description=?,starting_price_vnd=?,buy_now_price_vnd=?,planned_start_at=?,duration_sec=? WHERE id=? AND room_id=?",
         "ssiiiiii", title, description, start, buy, planned, duration, item_id, room_id);
     if (mutate_item(app, stmt, room_id) < 0) return database_error(app, id);
     if (!item_id) item_id = sqlite3_last_insert_rowid(app->db);
@@ -383,28 +370,50 @@ static json_object *item_command(App *app, int slot, json_object *id, const char
 }
 
 json_object *app_handle(App *app, int slot, const unsigned char *body, size_t length, long long starts) {
-    /* Keep phase-1 envelope validation and PING semantics in one place. */
-    json_object *base = protocol_handle(body, length, starts);
-    const char *code = json_object_get_string(get(base, "error_code"));
-    if (!code || strcmp(code, "UNKNOWN_COMMAND")) return base;
     json_object *request = protocol_parse(body, length);
-    if (!request) { json_object_put(base); return error(NULL, "INVALID_JSON"); }
+    json_object *base = protocol_validate_or_ping(request, starts);
+    if (base) { json_object_put(request); return base; }
     json_object *id = get(request, "request_id"), *payload = get(request, "payload");
     const char *command = json_object_get_string(get(request, "type"));
-    const char *known[] = {"REGISTER","LOGIN","PASSWORD_CHANGE","LOGOUT","ROOM_CREATE","ROOM_LIST","ROOM_DETAIL","ROOM_JOIN","ROOM_LEAVE","ROOM_SNAPSHOT","ROOM_PUBLISH","ITEM_CREATE","ITEM_UPDATE","ITEM_DELETE","ITEM_REORDER","ITEM_LIST",NULL};
+    const char *known[] = {"REGISTER","LOGIN","PASSWORD_CHANGE","LOGOUT","ROOM_CREATE","ROOM_LIST","ROOM_DETAIL","ROOM_JOIN","ROOM_LEAVE","ROOM_SNAPSHOT","ROOM_PUBLISH","ITEM_CREATE","ITEM_UPDATE","ITEM_DELETE","ITEM_REORDER","ITEM_LIST","BID","BUY_NOW",NULL};
     int found = 0;
     for (int i = 0; known[i]; i++) if (!strcmp(command, known[i])) found = 1;
-    if (!found) { json_object_put(request); return base; }
-    json_object_put(base);
+    if (!found) {
+        json_object *unknown = error(id, "UNKNOWN_COMMAND");
+        json_object_put(request);
+        return unknown;
+    }
     Session *s = &app->sessions[slot];
     json_object *reply;
+    long long user = s->user_id, room = s->room_id;
+    long long item = number(payload, "item_id", 1, INT64_MAX);
+    int order = !strcmp(command, "BID") || !strcmp(command, "BUY_NOW");
+    if (!order && (get(payload, "room_id") || !strcmp(command, "ROOM_CREATE")))
+        room = number(payload, "room_id", 1, INT64_MAX);
     if (!strcmp(command, "REGISTER") || !strcmp(command, "LOGIN") || !strcmp(command, "PASSWORD_CHANGE"))
         reply = auth_begin(app, slot, id, command, payload);
     else if (!s->user_id) reply = error(id, "AUTH_REQUIRED");
     else if (!strcmp(command, "LOGOUT")) { leave(app, slot); s->user_id = 0; s->username[0] = '\0'; reply = empty_success(id); }
+    else if (auction_tick(app, auction_now(app)) < 0) reply = database_error(app, id);
+    else if (order) {
+        if (get(payload, "room_id") && number(payload, "room_id", 1, INT64_MAX) != s->room_id)
+            reply = error(id, "NOT_IN_ROOM");
+        else reply = auction_order(app, s, id, item, number(payload, "amount_vnd", 0, 1000000000000000LL),
+                                   !strcmp(command, "BUY_NOW"));
+    }
     else if (!strncmp(command, "ROOM_", 5)) reply = room_command(app, slot, id, command, payload);
     else reply = item_command(app, slot, id, command, payload);
-    fprintf(stderr, "event=command command=%s slot=%d user_id=%lld room_id=%lld ok=%d\n", command, slot, s->user_id, s->room_id, reply ? json_object_get_boolean(get(reply, "ok")) : -1);
+    if (reply) {
+        json_object *data = get(reply, "data");
+        if (data && !strcmp(command, "ROOM_CREATE")) room = json_object_get_int64(get(data, "id"));
+        if (data && !strcmp(command, "ITEM_CREATE")) item = json_object_get_int64(get(data, "item_id"));
+        const char *reason = json_object_get_string(get(reply, "error_code"));
+        fprintf(stderr, "time_ms=%lld event=command command=%s slot=%d user_id=%lld room_id=%lld "
+                "item_id=%lld result=%s amount_vnd=%lld\n", auction_now(app), command, slot, user,
+                room > 0 ? room : 0, item > 0 ? item : 0, reason ? reason : "OK",
+                order && data ? (long long)json_object_get_int64(get(data, !strcmp(command,"BID") ?
+                    "current_price_vnd" : "final_price_vnd")) : 0);
+    }
     json_object_put(request);
     return reply;
 }

@@ -1,5 +1,7 @@
 # Phase 2 — phạm vi đã duyệt và hướng dẫn nghiệm thu
 
+> Tài liệu lưu lại bản Phase 2 ở commit `03c7503`. Bản hiện tại tự mở phiên và nâng cấp SQLite lên v3. Xem [hướng dẫn Phase 3](phase3.md) khi chạy thử.
+
 Mục tiêu: demo chức năng cơ bản bằng menu C, không nhập JSON. Ngoài tài khoản và phòng, đưa quản lý/công bố danh mục cơ bản từ phase 3 lên phase 2 để người tổ chức và hai khách có thể thao tác cùng nhau.
 
 ## Chức năng

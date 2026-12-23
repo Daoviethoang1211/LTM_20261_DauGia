@@ -1,8 +1,10 @@
 # LTM_20261_DauGia
 
-Ứng dụng đấu giá trực tuyến — bản demo phase 2 chạy trên Linux/Ubuntu WSL.
+Ứng dụng đấu giá trực tuyến — Phase 3 chạy trên Linux/Ubuntu WSL. Server C11 dùng TCP, `poll()` và socket không chặn. Client C có menu tiếng Việt, nhận sự kiện trong lúc chờ nhập.
 
-Đã có tài khoản/phiên, phòng nháp, danh mục do người tổ chức chuẩn bị/công bố, khách xem trước/vào/rời phòng, thông báo thành viên và client menu C. Server C11 dùng `poll()` và socket không chặn; SQLite tự nâng cấp v1→v2. Bid/mua ngay/timer/kết quả và GUI Qt thuộc phase sau. Kế hoạch hiện hành: [PLAN.md](PLAN.md). Kịch bản demo chi tiết: [docs/phase2.md](docs/phase2.md).
+**Đã chạy được** đăng ký, đăng nhập, quản lý phòng và danh mục, công bố, tham gia một phòng, tự mở theo lịch, đặt giá, cảnh báo và gia hạn 30 giây, mua ngay, chốt kết quả, chuyển món và phục hồi khi khởi động lại. Tìm kiếm, màn lịch sử cá nhân và GUI Qt thuộc mốc sau.
+
+[Xem kịch bản đấu giá ba người](docs/phase3.md) · [Giao thức TCP](docs/protocol.md) · [Kế hoạch](PLAN.md)
 
 Yêu cầu đã chốt: socket/giao thức client và server viết bằng C. GUI được thiết kế tùy ý; nếu dùng Qt, GUI gọi module mạng/giao thức C, không thay bằng `QTcpSocket`. Người tổ chức chuẩn bị và công bố danh mục/lịch trước cho khách xem; khách không tự đăng vật phẩm. Python và shell chỉ phục vụ kiểm thử/điều phối tiến trình, không thay phần giao tiếp C của ứng dụng.
 
@@ -38,13 +40,15 @@ make run
 make demo
 ```
 
-`make demo` vẫn là kiểm tra PING của phase 1. Để demo chức năng phase 2, giữ `make run` ở terminal server rồi mở ba terminal khác, mỗi terminal chạy:
+`make demo` vẫn là kiểm tra PING của phase 1. Để demo đấu giá Phase 3, giữ `make run` ở terminal server rồi mở ba terminal khác, mỗi terminal chạy:
 
 ```bash
 make client
 ```
 
-Menu có đăng ký/đăng nhập, tạo phòng, quản lý/công bố danh mục, xem trước/vào/rời phòng. Xem [kịch bản 3 người](docs/phase2.md). Menu không yêu cầu nhập JSON. Mỗi client giữ một kết nối và nhận thông báo thành viên khi đang chờ nhập.
+Sau khi vào phòng bằng lựa chọn 6, dùng 15 để đặt giá và 16 để mua ngay. Dùng 13 để tải lại trạng thái phòng. Xem [kịch bản 3 người](docs/phase3.md). Không cần nhập JSON.
+
+**Lưu ý dữ liệu.** Server tự nâng cấp SQLite v1/v2 lên v3 trong transaction. Những phòng đã công bố có lịch cũ sẽ tự chạy khi server khởi động. Để demo riêng, dùng `make run DB=var/phase3-demo.db` thay cho `make run`.
 
 Mặc định dùng `127.0.0.1:5555`, CSDL `var/auction.db`. Có thể đổi bằng `make run PORT=5556 DB=var/demo.db` và `make demo PORT=5556`. `make run` in log ra stderr; có thể lưu bằng `make run 2>>var/server.log` sau khi tạo thư mục `var`.
 
@@ -81,8 +85,9 @@ Mỗi client nhận JSON chứa PONG và ID tương ứng. Khởi động lại 
 | `src/server.c` | Event loop, kết nối, buffer hữu hạn, backpressure, timeout, log. |
 | `src/frame.*` | Header độ dài dùng chung server và client. |
 | `src/protocol.*` | JSON, kiểm tra UTF-8/envelope, response và PING tương thích phase 1. |
-| `src/storage.*` | SQLite, foreign keys, transaction, migration qua `user_version`. |
+| `src/storage.*` | SQLite, foreign keys, transaction, migration qua `user_version`, hàm truy vấn dùng chung. |
 | `src/app.*` | Phiên, quyền, tài khoản, phòng/danh mục, snapshot và sự kiện thành viên. Chỉ event loop truy cập DB/phiên. |
+| `src/auction.*` | Lịch, bước giá, cảnh báo, mua ngay, transaction chốt kết quả và phát sự kiện. |
 | `src/auth_worker.*` | Argon2id ngoài event loop, tối đa 16 yêu cầu auth chưa thu kết quả. |
 | `src/client_net.*` | Socket, framing, JSON request/response và callback event trong thư viện C dùng lại. |
 | `src/menu.c` | Menu giữ kết nối, nhập mật khẩu ẩn trên terminal, xem danh mục và nhận thông báo. |
@@ -90,17 +95,17 @@ Mỗi client nhận JSON chứa PONG và ID tương ứng. Khởi động lại 
 
 Wire format, mã lỗi và giới hạn: [docs/protocol.md](docs/protocol.md).
 
-Phase 2 thêm tài khoản/phòng/danh mục và migration v2; phase 3 sẽ thêm luật đấu giá/clock/timer và migration tiếp theo. Không đặt luật nghiệp vụ vào callback socket. Migration giữ dữ liệu cũ và chạy trong transaction; server từ chối CSDL có version mới hơn mình hiểu.
+Chỉ luồng chính thay đổi SQLite và phiên. Một worker riêng băm và xác minh mật khẩu. Server xử lý từng lệnh đặt giá tuần tự, dùng đồng hồ monotonic khi đang chạy và lưu hạn chót dưới dạng Unix mili giây. Sau mỗi giao dịch thành công, cả phòng nhận cùng một sự kiện. Khi khởi động lại, món LIVE còn hạn được tiếp tục, món quá hạn được chốt một lần. Với món vẫn đang chờ đã tới lịch, thời lượng tính từ lúc mở thực tế.
 
-Luồng phase 2: phòng `DRAFT` để chuẩn bị/sắp danh mục → `ROOM_PUBLISH` để khách xem trước. Danh mục khóa sau công bố; **chưa tự mở đấu giá khi đến lịch**. `build/libauction_client.a` và `src/client_net.h` là thư viện/API C gọi được từ C++; GUI sau này xử lý hiển thị và gọi thư viện từ worker để không chặn UI.
-
-Schema v2 giữ `server_starts` và bổ sung `users`, `rooms`, `items`; các field bid/kết quả sẽ thêm bằng migration phase 3. Dùng Argon2id có salt qua libsodium; băm/xác minh chạy ở một worker với hàng đợi giới hạn, SQLite/phiên chỉ cập nhật trên event loop. Kết quả auth gắn generation kết nối để tránh áp vào slot đã được tái sử dụng. Request auth trên cùng kết nối được xử lý theo thứ tự; đầy hàng đợi trả `SERVER_BUSY`.
+Schema v3 gồm `server_starts`, `users`, `rooms`, `items`, `bids` và `participations`. Phiên đăng nhập và danh sách đang online chỉ nằm trong RAM. Thư viện `build/libauction_client.a` có API C tại `src/client_net.h` dùng được từ C++.
 
 ## Nghiệm thu
 
 `make test`: 3 client đồng thời; frame chia/gộp; đọc response từng byte; tiếng Việt; JSON/UTF-8 sai; request sai; frame quá lớn/rỗng/tối đa; ngắt giữa frame; half-close; client chậm; timeout frame dở; client C; restart thường và kill đột ngột; rollback migration lỗi; từ chối schema tương lai. Test dùng cổng trống và CSDL tạm riêng, không sửa `var/auction.db`.
 
-Phase 2 thêm kiểm thử tài khoản/đổi mật khẩu, đăng nhập trùng/cạnh tranh, auth queue, kết nối bị tái sử dụng, ẩn nháp/phân quyền/khóa danh mục, thứ tự vật phẩm, snapshot/sự kiện, giới hạn một phòng, restart giữ danh mục, nâng cấp v1→v2 và thao tác menu C không nhập JSON.
+Phase 2 thêm kiểm thử tài khoản/đổi mật khẩu, đăng nhập trùng/cạnh tranh, auth queue, kết nối bị tái sử dụng, ẩn nháp/phân quyền/khóa danh mục, thứ tự vật phẩm, snapshot/sự kiện, giới hạn một phòng, restart giữ danh mục, nâng cấp từ v1 và thao tác menu C không nhập JSON.
+
+Phase 3 bổ sung [test đấu giá](tests/test_auction.py) cho timer thật, hai người cùng trả giá, quyền hoạt động trong phòng, mua ngay, chuyển món, rollback, restart, nâng cấp v2 và thao tác menu. Chạy riêng bằng `make && python3 -m unittest discover -s tests -p test_auction.py -v`. Một ca chờ đủ 30 giây để kiểm chứng server tự chốt mà không có request.
 
 Đọc từng byte không bảo đảm kernel tạo short write; server xử lý số byte thực tế của `send()`, giữ phần còn lại đến `POLLOUT`. Test client chậm kiểm tra khả năng phục vụ client khác và thu hồi kết nối bị nghẽn.
 
