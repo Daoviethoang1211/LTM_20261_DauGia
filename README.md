@@ -2,11 +2,11 @@
 
 Ứng dụng đấu giá trực tuyến — Phase 4 chạy trên Linux/Ubuntu WSL. Server C11 dùng TCP, `poll()` và socket không chặn. Client C có menu tiếng Việt, nhận sự kiện trong lúc chờ nhập.
 
-**Đã chạy được** đăng ký, đăng nhập, quản lý phòng và danh mục, công bố, tham gia một phòng, tự mở theo lịch, đặt giá, cảnh báo và gia hạn 30 giây, mua ngay, chốt kết quả, chuyển món và phục hồi khi khởi động lại. Phase 4 bổ sung tìm kiếm, vào phòng từ kết quả, lịch sử và thống kê cá nhân. GUI Qt thuộc mốc tiếp theo.
+**Đã chạy được** đăng ký, đăng nhập, quản lý phòng và danh mục, công bố, tham gia một phòng, tự mở theo lịch, đặt giá, cảnh báo và gia hạn 30 giây, mua ngay, chốt kết quả, chuyển món và phục hồi khi khởi động lại. Phase 4 bổ sung tìm kiếm, vào phòng từ kết quả, lịch sử và thống kê cá nhân. GUI PyQt5 đang làm ở Phase 5.
 
 [Xem kịch bản đấu giá ba người](docs/phase3.md) · [Giao thức TCP](docs/protocol.md) · [Kế hoạch](PLAN.md)
 
-Yêu cầu đã chốt: socket/giao thức client và server viết bằng C. GUI được thiết kế tùy ý; nếu dùng Qt, GUI gọi module mạng/giao thức C, không thay bằng `QTcpSocket`. Người tổ chức chuẩn bị và công bố danh mục/lịch trước cho khách xem; khách không tự đăng vật phẩm. Python và shell chỉ phục vụ kiểm thử/điều phối tiến trình, không thay phần giao tiếp C của ứng dụng.
+Yêu cầu đã chốt: socket/giao thức client và server viết bằng C. GUI dùng PyQt5 và gọi module mạng/giao thức C qua thư viện động, không thay bằng `QTcpSocket` hay socket Python. Người tổ chức chuẩn bị và công bố danh mục/lịch trước cho khách xem; khách không tự đăng vật phẩm. Python và shell chỉ phục vụ kiểm thử/điều phối tiến trình, không thay phần giao tiếp C của ứng dụng.
 
 ## Build trong Ubuntu WSL
 
@@ -60,6 +60,18 @@ Sau khi vào phòng bằng lựa chọn 6, dùng 15 để đặt giá và 16 đ�
 
 Mặc định dùng `127.0.0.1:5555`, CSDL `var/auction.db`. Có thể đổi bằng `make run PORT=5556 DB=var/demo.db` và `make demo PORT=5556`. `make run` in log ra stderr; có thể lưu bằng `make run 2>>var/server.log` sau khi tạo thư mục `var`.
 
+### GUI PyQt5 (Phase 5, đang làm)
+
+`make` tạo thêm `build/libauction_client.so` từ `client_net`, `frame`, `protocol` và cầu nối `src/client_bridge.c`. `gui/bridge.py` gọi thư viện qua ctypes, `gui/network.py` cho một luồng mạng giữ kết nối và đẩy kết quả lên giao diện bằng Qt signal. Chạy Python trong Ubuntu/WSL, vì Python Windows không nạp được `.so` Linux.
+
+```bash
+sudo apt-get install -y python3-pyqt5
+make run                          # terminal 1
+python3 -m gui.dev_probe 127.0.0.1 5555   # màn thử: đăng nhập, vào phòng, xem event
+```
+
+Cửa sổ thật cần WSLg. `make test` tự bỏ qua test PyQt5 khi chưa cài; test cầu nối ctypes luôn chạy.
+
 Makefile lấy dependency qua `pkg-config`, không tải thư viện khi build. Môi trường kiểm chứng: json-c 0.18, SQLite 3.46.1 và libsodium 1.0.18. Trên môi trường này, chế độ strict của json-c từ chối ký tự UTF-8 trực tiếp. Module giao thức kiểm tra UTF-8 rồi chuyển Unicode thành JSON escape trong buffer tạm trước khi parse strict; nội dung gửi/nhận vẫn là UTF-8. json-c dùng MIT, libsodium dùng ISC, SQLite thuộc public domain; link từ gói Ubuntu, không vendor thư viện vào repo. Python chỉ dùng thư viện chuẩn để kiểm thử.
 
 ## Chạy server và ba client
@@ -100,6 +112,8 @@ Mỗi client nhận JSON chứa PONG và ID tương ứng. Khởi động lại 
 | `src/auth_worker.*` | Argon2id ngoài event loop, tối đa 16 yêu cầu auth chưa thu kết quả. |
 | `src/client_net.*` | Socket, framing, JSON request/response và callback event trong thư viện C dùng lại. |
 | `src/menu.c` | Menu giữ kết nối, nhập mật khẩu ẩn trên terminal, xem danh mục và nhận thông báo. |
+| `src/client_bridge.*` | API phẳng cho ctypes: handle mờ, JSON dạng chuỗi, hàm giải phóng chuỗi, ngắt chờ an toàn khi đóng. |
+| `gui/` | PyQt5: `bridge.py` (ctypes), `network.py` (luồng mạng và signal), `login.py`, `dev_probe.py` (màn thử). |
 | `tests/` | Kiểm thử TCP thật và menu C, CSDL tạm, tự khởi động/dừng server. |
 
 Wire format, mã lỗi và giới hạn: [docs/protocol.md](docs/protocol.md).

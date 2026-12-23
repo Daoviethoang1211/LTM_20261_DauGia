@@ -2,7 +2,7 @@
 
 TCP/IPv4. Frame gồm 4 byte unsigned big-endian (độ dài body theo byte, không tính header), tiếp theo là JSON UTF-8. Body từ 1 đến 65.536 byte. Không có newline hoặc NUL kết thúc frame.
 
-Phần socket, framing và xử lý giao thức ứng dụng phải viết bằng C ở cả client và server. GUI có thể dùng C++/Qt nhưng phải gọi module C; không dùng `QTcpSocket` thay lớp socket C. Test harness Python chỉ là công cụ kiểm thử.
+Phần socket, framing và xử lý giao thức ứng dụng phải viết bằng C ở cả client và server. GUI dùng PyQt5 và gọi module C qua `build/libauction_client.so` (`src/client_bridge.h`, ctypes trong `gui/bridge.py`); không dùng `QTcpSocket` hay socket Python thay lớp socket C. Test harness Python dùng socket thô chỉ là công cụ kiểm thử.
 
 Mỗi kết nối mang nhiều request. Header/body có thể bị chia hoặc gộp bởi TCP. Response trả theo thứ tự request trên cùng kết nối; event thành viên và đấu giá có thể xen giữa các response. Client phân biệt `event` với response và đối chiếu `request_id`. Khi có auth đang chờ worker, server tạm dừng đọc/xử lý request tiếp theo của kết nối đó, giữ phần frame đã nhận trong buffer hữu hạn.
 
