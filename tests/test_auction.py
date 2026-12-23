@@ -69,6 +69,8 @@ class AuctionTests(AuctionFixture):
         self.assertGreaterEqual(next_item["started_at_ms"], result["finished_at_ms"])
         self.denied(b, "BID", "ITEM_FINISHED", item_id=first, amount_vnd=130000)
         self.assertEqual(a.ok("BUY_NOW", item_id=second)["room_status"], "FINISHED")
+        self.assertEqual(b.ok("HISTORY_GET")["summary"]["won"], 1)
+        self.assertEqual(a.ok("HISTORY_GET")["summary"]["lost"], 1)
         with self.db() as db:
             self.assertEqual(db.execute("SELECT COUNT(*) FROM bids").fetchone()[0], 2)
             self.assertEqual(db.execute("SELECT COUNT(*) FROM participations").fetchone()[0], 4)

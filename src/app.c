@@ -2,6 +2,7 @@
 #include "protocol.h"
 #include "storage.h"
 #include "auction.h"
+#include "queries.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -125,6 +126,7 @@ static void leave(App *app, int slot) {
 }
 int app_start(App *app, sqlite3 *db, AppEmit emit, void *context) {
     memset(app, 0, sizeof *app); app->db = db; app->emit = emit; app->context = context;
+    if (queries_init(db) < 0) return -1;
     auction_clock_init(app);
     return auth_worker_start(&app->auth);
 }
@@ -369,13 +371,42 @@ static json_object *item_command(App *app, int slot, json_object *id, const char
     return protocol_success(id, data);
 }
 
+static long long optional_number(json_object *payload, const char *key, long long fallback, long long max) {
+    json_object *value;
+    return json_object_object_get_ex(payload, key, &value) ? number(payload, key, 0, max) : fallback;
+}
+
+static json_object *query_command(App *app, long long user, json_object *id, const char *command,
+                                  json_object *payload) {
+    json_object *field, *data;
+    long long offset = optional_number(payload, "offset", 0, 1000000000);
+    if (offset < 0) return error(id, "INVALID_REQUEST");
+    if (!strcmp(command, "ITEM_SEARCH")) {
+        const char *query = json_object_object_get_ex(payload, "query", &field)
+            ? text(payload, "query", 0, 512) : "";
+        long long from = optional_number(payload, "from_at", 0, 253402300799LL);
+        long long to = optional_number(payload, "to_at", 253402300800LL, 253402300800LL);
+        if (!query || from < 0 || from >= to) return error(id, "INVALID_REQUEST");
+        data = search_items(app->db, query, from, to, offset);
+    } else if (json_object_object_get_ex(payload, "item_id", &field)) {
+        long long item = number(payload, "item_id", 1, INT64_MAX);
+        if (item < 1) return error(id, "INVALID_REQUEST");
+        data = user_bids(app->db, user, item, offset);
+    } else {
+        data = user_history(app->db, user, offset);
+    }
+    if (!data) return database_error(app, id);
+    json_object_object_add(data, "server_time_ms", json_object_new_int64(auction_now(app)));
+    return protocol_success(id, data);
+}
+
 json_object *app_handle(App *app, int slot, const unsigned char *body, size_t length, long long starts) {
     json_object *request = protocol_parse(body, length);
     json_object *base = protocol_validate_or_ping(request, starts);
     if (base) { json_object_put(request); return base; }
     json_object *id = get(request, "request_id"), *payload = get(request, "payload");
     const char *command = json_object_get_string(get(request, "type"));
-    const char *known[] = {"REGISTER","LOGIN","PASSWORD_CHANGE","LOGOUT","ROOM_CREATE","ROOM_LIST","ROOM_DETAIL","ROOM_JOIN","ROOM_LEAVE","ROOM_SNAPSHOT","ROOM_PUBLISH","ITEM_CREATE","ITEM_UPDATE","ITEM_DELETE","ITEM_REORDER","ITEM_LIST","BID","BUY_NOW",NULL};
+    const char *known[] = {"REGISTER","LOGIN","PASSWORD_CHANGE","LOGOUT","ROOM_CREATE","ROOM_LIST","ROOM_DETAIL","ROOM_JOIN","ROOM_LEAVE","ROOM_SNAPSHOT","ROOM_PUBLISH","ITEM_CREATE","ITEM_UPDATE","ITEM_DELETE","ITEM_REORDER","ITEM_LIST","BID","BUY_NOW","ITEM_SEARCH","HISTORY_GET",NULL};
     int found = 0;
     for (int i = 0; known[i]; i++) if (!strcmp(command, known[i])) found = 1;
     if (!found) {
@@ -395,6 +426,8 @@ json_object *app_handle(App *app, int slot, const unsigned char *body, size_t le
     else if (!s->user_id) reply = error(id, "AUTH_REQUIRED");
     else if (!strcmp(command, "LOGOUT")) { leave(app, slot); s->user_id = 0; s->username[0] = '\0'; reply = empty_success(id); }
     else if (auction_tick(app, auction_now(app)) < 0) reply = database_error(app, id);
+    else if (!strcmp(command, "ITEM_SEARCH") || !strcmp(command, "HISTORY_GET"))
+        reply = query_command(app, user, id, command, payload);
     else if (order) {
         if (get(payload, "room_id") && number(payload, "room_id", 1, INT64_MAX) != s->room_id)
             reply = error(id, "NOT_IN_ROOM");

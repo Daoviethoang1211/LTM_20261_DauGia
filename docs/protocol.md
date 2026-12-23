@@ -1,4 +1,4 @@
-# Giao thức TCP — Phase 3
+# Giao thức TCP — Phase 4
 
 TCP/IPv4. Frame gồm 4 byte unsigned big-endian (độ dài body theo byte, không tính header), tiếp theo là JSON UTF-8. Body từ 1 đến 65.536 byte. Không có newline hoặc NUL kết thúc frame.
 
@@ -139,6 +139,44 @@ Ví dụ sự kiện gia hạn
 {"event":"BID_ACCEPTED","room_id":1,"item_id":42,"title":"Máy ảnh","version":8,"room_status":"ACTIVE","status":"LIVE","server_time_ms":1800000040000,"started_at_ms":1800000000000,"deadline_ms":1800000070000,"current_price_vnd":110000,"leader_user_id":3,"winner_user_id":null,"final_price_vnd":null,"finish_method":null,"finished_at_ms":null,"extended":true}
 ```
 
-Sau restart, phiên đăng nhập bị xóa. Hạn đã lưu vẫn có hiệu lực, món quá hạn được chốt một lần. Khách vào giữa phiên lấy thời gian còn lại từ snapshot. Server lưu người xem khi món mở hoặc khi họ vào giữa phiên và người mua ngay, loại trừ chủ phòng. Chưa có lệnh tra cứu lịch sử cá nhân.
+Sau restart, phiên đăng nhập bị xóa. Hạn đã lưu vẫn có hiệu lực, món quá hạn được chốt một lần. Khách vào giữa phiên lấy thời gian còn lại từ snapshot. Server lưu người xem khi món mở hoặc khi họ vào giữa phiên và người mua ngay, loại trừ chủ phòng.
 
 Lỗi nghiệp vụ giữ kết nối và trả request_id. Log ghi thời gian, lệnh, slot/user/room/item, kết quả và số tiền giao dịch thành công. Không ghi nguyên payload, mật khẩu hay hash.
+
+## Tra cứu và thống kê cá nhân
+
+Hai lệnh yêu cầu đăng nhập. Mỗi trang tối đa 10 dòng, có `server_time_ms` và `next_offset`. Truy vấn lần đầu bỏ qua `offset` hoặc gửi 0. Muốn xem tiếp, gửi lại bộ lọc với `offset` bằng `next_offset` vừa nhận. Giá trị null báo đã hết. Dữ liệu phản ánh thời điểm từng truy vấn, thứ tự có thể đổi khi phòng mở hoặc chốt món.
+
+### ITEM_SEARCH
+
+```json
+{"type":"ITEM_SEARCH","request_id":"s1","payload":{"query":"máy ảnh","from_at":1800000000,"to_at":1800003600}}
+```
+
+- Các điều kiện đều tùy chọn và được kết hợp bằng AND. Bỏ hết để liệt kê toàn bộ vật phẩm đã công bố. Phòng nháp bị ẩn cả với chủ phòng trong lệnh tìm kiếm.
+- `query` tối đa 512 byte UTF-8, khớp chuỗi con trong tên hoặc mô tả. Không phân biệt hoa thường, phân biệt dấu, các ký tự % và _ được tìm theo nghĩa đen.
+- `from_at` và `to_at` là giây Unix. Lọc theo giờ bắt đầu dự kiến với `from_at <= planned_start_at < to_at`. Khoảng rỗng hoặc ngược trả `INVALID_REQUEST`.
+- `data.items` gồm thông tin như ITEM_LIST và `room_name`. Ưu tiên LIVE, kế đến QUEUED, sau cùng là các món đã chốt. Trong mỗi nhóm, sắp theo lịch, phòng, vị trí và ID.
+- Tìm kiếm giữ nguyên phòng đang tham gia. Khi chọn một dòng, client gửi ROOM_JOIN với `room_id` của dòng đó và dùng snapshot mới nhất. Server vẫn chặn vào phòng thứ hai khi chưa rời phòng hiện tại.
+
+### HISTORY_GET
+
+```json
+{"type":"HISTORY_GET","request_id":"h1","payload":{}}
+{"type":"HISTORY_GET","request_id":"h2","payload":{"item_id":42}}
+```
+
+Server chỉ dùng tài khoản của phiên TCP hiện tại. Không thể yêu cầu lịch sử của người khác bằng cách thêm `user_id`.
+
+- Khi không có `item_id`, `data.history` trả một dòng cho mỗi vật phẩm đã tham gia, mới nhất trước theo giờ chốt hoặc giờ bắt đầu nếu còn LIVE. Mỗi dòng có `item_id`, thông tin phòng, tên vật phẩm, trạng thái, giá, kết quả, `bid_count`, `my_highest_vnd` và `outcome`. Xem trước danh mục hoặc chờ khi chưa mở không được tính. Khách đã từng xem lúc LIVE vẫn được tính sau khi rời phòng.
+- `data.summary` tổng hợp tất cả các trang. `total` là tổng số vật phẩm đã tham gia, `bids` là số lần đặt giá hợp lệ. Năm nhóm dưới đây loại trừ lẫn nhau.
+
+| outcome | Trường tổng | Cách tính |
+| --- | --- | --- |
+| LIVE | live | Đã tham gia, món vẫn đang đấu |
+| WON | won | Thắng khi hết giờ |
+| BOUGHT | bought | Mua ngay kể cả trước khi mở |
+| LOST | lost | Đã đặt giá hợp lệ nhưng người khác thắng hoặc mua ngay |
+| VIEWED | viewed | Chỉ xem món đã kết thúc |
+
+Khi gửi `item_id`, `data.bids` liệt kê các lần chính mình đặt giá thành công cho món đó, mới nhất trước. Mỗi dòng có `item_id`, `amount_vnd`, `created_at_ms`. Nếu chưa đặt giá hoặc món không tồn tại, trả mảng rỗng.

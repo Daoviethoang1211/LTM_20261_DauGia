@@ -110,13 +110,20 @@ static int ask_number(Menu *menu, json_object *payload, const char *name, const 
     if (errno || end == buffer || *end) { puts("Cần nhập số nguyên."); return 0; }
     json_object_object_add(payload, name, json_object_new_int64(value)); return 1;
 }
+static void format_time(long long seconds, char *stamp, size_t size) {
+    time_t value = (time_t)seconds;
+    struct tm local;
+    if (!localtime_r(&value, &local) || !strftime(stamp, size, "%Y-%m-%d %H:%M:%S %Z", &local))
+        snprintf(stamp, size, "-");
+}
 static void display_items(json_object *items, long long now) {
     puts("Vật phẩm (thời gian bắt đầu là dự kiến):");
     for (size_t i = 0; i < json_object_array_length(items); i++) {
         json_object *item = json_object_array_get_idx(items, i);
-        time_t start = (time_t)integer(item, "planned_start_at");
-        struct tm tm; char stamp[32];
-        localtime_r(&start, &tm); strftime(stamp, sizeof stamp, "%Y-%m-%d %H:%M:%S %Z", &tm);
+        if (field(item,"room_name"))
+            printf("[%zu] Phòng #%lld · %s\n", i+1, integer(item,"room_id"), string(item,"room_name"));
+        char stamp[64];
+        format_time(integer(item, "planned_start_at"), stamp, sizeof stamp);
         printf("  #%lld [thứ tự %lld] %s | %s\n    Khởi điểm: %lld VND; mua ngay: %lld VND; %s; %lld giây\n    %s\n",
                integer(item,"id"), integer(item,"queue_position"), string(item,"title"), string(item,"status"),
                integer(item,"starting_price_vnd"), integer(item,"buy_now_price_vnd"), stamp,
@@ -158,12 +165,10 @@ static void display(Menu *menu, const char *command, json_object *reply) {
     if (field(data,"item_id")) printf("ID vật phẩm: %lld\n",integer(data,"item_id"));
     if (!strcmp(command,"REGISTER")) printf("ID tài khoản: %lld. Hãy đăng nhập.\n",integer(data,"user_id"));
 }
-static int item_fields(Menu *menu, json_object *payload) {
-    if (!ask_text(menu,payload,"title","Tên vật phẩm: ",0) || !ask_text(menu,payload,"description","Mô tả: ",0) ||
-        !ask_number(menu,payload,"starting_price_vnd","Giá khởi điểm (VND): ") ||
-        !ask_number(menu,payload,"buy_now_price_vnd","Giá mua ngay (VND): ")) return 0;
+static int ask_time(Menu *menu, json_object *payload, const char *key, const char *prompt, int optional) {
     char buffer[64]; struct tm tm = {0}; int year,month,day,hour,minute,second=0,used=0;
-    if (!input(menu,"Bắt đầu dự kiến GIỜ MÁY WSL (YYYY-MM-DD HH:MM[:SS]): ",buffer,sizeof buffer,0)) return 0;
+    if (!input(menu,prompt,buffer,sizeof buffer,0)) return 0;
+    if (optional && !*buffer) return 1;
     int with_seconds = strlen(buffer) == 19;
     int fields = with_seconds
         ? sscanf(buffer,"%4d-%2d-%2d %2d:%2d:%2d%n",&year,&month,&day,&hour,&minute,&second,&used)
@@ -175,12 +180,108 @@ static int item_fields(Menu *menu, json_object *payload) {
     tm.tm_year=year-1900; tm.tm_mon=month-1; tm.tm_mday=day; tm.tm_hour=hour; tm.tm_min=minute; tm.tm_sec=second; tm.tm_isdst=-1;
     time_t start=mktime(&tm);
     if (start==(time_t)-1 || tm.tm_year!=year-1900 || tm.tm_mon!=month-1 || tm.tm_mday!=day) { puts("Ngày không hợp lệ."); return 0; }
-    json_object_object_add(payload,"planned_start_at",json_object_new_int64((long long)start));
+    json_object_object_add(payload,key,json_object_new_int64((long long)start));
+    return 1;
+}
+static int item_fields(Menu *menu, json_object *payload) {
+    if (!ask_text(menu,payload,"title","Tên vật phẩm: ",0) || !ask_text(menu,payload,"description","Mô tả: ",0) ||
+        !ask_number(menu,payload,"starting_price_vnd","Giá khởi điểm (VND): ") ||
+        !ask_number(menu,payload,"buy_now_price_vnd","Giá mua ngay (VND): ")) return 0;
+    if (!ask_time(menu,payload,"planned_start_at","Bắt đầu dự kiến GIỜ MÁY WSL (YYYY-MM-DD HH:MM[:SS]): ",0))
+        return 0;
     return ask_number(menu,payload,"duration_sec","Thời lượng (30–86400 giây): ");
 }
+static void display_history(json_object *data) {
+    json_object *stats = field(data,"summary"), *history = field(data,"history");
+    printf("Đã tham gia: %lld | Đang đấu: %lld | Thắng: %lld | Thua: %lld\n"
+           "Mua ngay: %lld | Chỉ xem: %lld | Lượt đặt giá: %lld\n",
+           integer(stats,"total"), integer(stats,"live"), integer(stats,"won"), integer(stats,"lost"),
+           integer(stats,"bought"), integer(stats,"viewed"), integer(stats,"bids"));
+    for (size_t i=0; i<json_object_array_length(history); i++) {
+        json_object *entry = json_object_array_get_idx(history,i);
+        const char *outcome = string(entry,"outcome");
+        const char *label = !strcmp(outcome,"BOUGHT") ? "Mua ngay" : !strcmp(outcome,"WON") ? "Thắng" :
+            !strcmp(outcome,"LOST") ? "Thua" : !strcmp(outcome,"LIVE") ? "Đang đấu" : "Chỉ xem";
+        char stamp[64];
+        long long finished = integer(entry,"finished_at_ms");
+        format_time((finished ? finished : integer(entry,"started_at_ms"))/1000, stamp, sizeof stamp);
+        printf("[%zu] %s | Phòng #%lld %s | #%lld %s | %s\n", i+1, label, integer(entry,"room_id"),
+               string(entry,"room_name"),integer(entry,"item_id"),string(entry,"title"),stamp);
+        if (integer(entry,"bid_count"))
+            printf("    Bạn đặt %lld lượt, cao nhất %lld VND\n", integer(entry,"bid_count"),integer(entry,"my_highest_vnd"));
+        display_auction(entry, integer(data,"server_time_ms"));
+    }
+}
+
+static void browse(Menu *menu, int search, long long item_id) {
+    json_object *payload = json_object_new_object();
+    const char *command = search ? "ITEM_SEARCH" : "HISTORY_GET";
+    const char *key = search ? "items" : item_id ? "bids" : "history";
+    if (search) {
+        puts("Tìm theo tên, mô tả và giờ mở dự kiến. Nhấn Enter để bỏ qua từng bộ lọc.");
+        puts("Giờ máy WSL, định dạng YYYY-MM-DD HH:MM[:SS].");
+        if (!ask_text(menu,payload,"query","Từ khóa: ",0) ||
+            !ask_time(menu,payload,"from_at","Từ (bao gồm): ",1) ||
+            !ask_time(menu,payload,"to_at","Đến (không bao gồm): ",1)) goto done;
+    } else if (item_id) json_object_object_add(payload,"item_id",json_object_new_int64(item_id));
+    long long offset = 0;
+    for (;;) {
+        json_object_object_add(payload,"offset",json_object_new_int64(offset));
+        json_object *reply = client_request(&menu->net,command,payload,event_received,menu);
+        if (!reply) { menu->lost=1; break; }
+        json_object *data=field(reply,"data"), *rows=field(data,key);
+        if (!rows) { display(menu,command,reply); json_object_put(reply); break; }
+        size_t count=json_object_array_length(rows);
+        if (search && count) display_items(rows,integer(data,"server_time_ms"));
+        else if (!search && !item_id) display_history(data);
+        else if (item_id) {
+            printf("Các lần bạn đặt giá cho vật phẩm #%lld\n", item_id);
+            for (size_t i=0; i<count; i++) {
+                json_object *bid=json_object_array_get_idx(rows,i);
+                char stamp[64];
+                format_time(integer(bid,"created_at_ms")/1000,stamp,sizeof stamp);
+                printf("    %s | %lld VND\n", stamp,integer(bid,"amount_vnd"));
+            }
+        }
+        if (!count) puts("Không có kết quả.");
+        int more=field(data,"next_offset")!=NULL;
+        if (!count || (item_id && !more)) { json_object_put(reply); break; }
+        if (!item_id) puts(search ? "Nhập số [dòng] để vào phòng." : "Nhập số [dòng] để xem các lần đặt giá.");
+        char choice[32];
+        if (!input(menu,more ? "n. Trang sau | 0. Quay lại: " : "0. Quay lại: ",choice,sizeof choice,0) ||
+            !*choice || !strcmp(choice,"0")) { json_object_put(reply); break; }
+        if (more && !strcmp(choice,"n")) {
+            offset=integer(data,"next_offset");
+            json_object_put(reply);
+            continue;
+        }
+        char *end;
+        long index=strtol(choice,&end,10);
+        if (item_id || *end || index<1 || (size_t)index>count) {
+            puts("Lựa chọn không hợp lệ.");
+            json_object_put(reply);
+            continue;
+        }
+        json_object *row=json_object_array_get_idx(rows,(size_t)index-1);
+        if (search) {
+            json_object *join=json_object_new_object();
+            json_object_object_add(join,"room_id",json_object_new_int64(integer(row,"room_id")));
+            json_object *joined=client_request(&menu->net,"ROOM_JOIN",join,event_received,menu);
+            if (joined) display(menu,"ROOM_JOIN",joined);
+            else menu->lost=1;
+            json_object_put(joined);
+            json_object_put(join);
+        } else browse(menu,0,integer(row,"item_id"));
+        json_object_put(reply);
+        break;
+    }
+done:
+    json_object_put(payload);
+}
+
 static int menu_run(Menu *menu) {
     setvbuf(stdin,NULL,_IONBF,0);
-    puts("ĐẤU GIÁ — PHASE 3 | Bước giá tối thiểu 10.000 VND");
+    puts("ĐẤU GIÁ — PHASE 4 | Bước giá tối thiểu 10.000 VND");
     for (;;) {
         if (interrupted) break;
         char choice[32]; const char *command=NULL;
@@ -190,9 +291,15 @@ static int menu_run(Menu *menu) {
             puts("1. Đăng xuất  2. Đổi mật khẩu  3. Tạo phòng nháp  4. Danh sách phòng\n5. Xem/chọn phòng  6. Vào phòng  7. Rời phòng  13. Snapshot  14. Xem vật phẩm");
             if (menu->owner && menu->draft) puts("Danh mục phòng nháp đang chọn: 8. Thêm  9. Sửa  10. Xóa  11. Sắp thứ tự  12. Công bố");
             if (menu->joined_room) printf("Phòng #%lld: 15. Đặt giá  16. Mua ngay\n", menu->joined_room);
+            puts("17. Tìm vật phẩm  18. Lịch sử và thống kê cá nhân");
             puts("0. Thoát");
         }
         if (!input(menu,"Chọn: ",choice,sizeof choice,0) || !strcmp(choice,"0")) break;
+        if (menu->user_id && (!strcmp(choice,"17") || !strcmp(choice,"18"))) {
+            browse(menu,!strcmp(choice,"17"),0);
+            if (menu->lost) break;
+            continue;
+        }
         json_object *p=json_object_new_object(); int valid=1;
         if (!menu->user_id) {
             if (!strcmp(choice,"1")) command="REGISTER";

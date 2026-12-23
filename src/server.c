@@ -138,7 +138,7 @@ int main(int argc, char **argv) {
     for (int i = 0; i < CLIENT_MAX; i++) clients[i].fd = -1;
     App app;
     if (app_start(&app, db, emit, clients) < 0) {
-        fprintf(stderr, "auth worker initialization failed\n");
+        fprintf(stderr, "application initialization failed\n");
         free(clients); if (listener >= 0) close(listener); sqlite3_close(db); return 1;
     }
     if (listener < 0) goto cleanup;

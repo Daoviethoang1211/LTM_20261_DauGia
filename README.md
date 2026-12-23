@@ -1,8 +1,8 @@
 # LTM_20261_DauGia
 
-Ứng dụng đấu giá trực tuyến — Phase 3 chạy trên Linux/Ubuntu WSL. Server C11 dùng TCP, `poll()` và socket không chặn. Client C có menu tiếng Việt, nhận sự kiện trong lúc chờ nhập.
+Ứng dụng đấu giá trực tuyến — Phase 4 chạy trên Linux/Ubuntu WSL. Server C11 dùng TCP, `poll()` và socket không chặn. Client C có menu tiếng Việt, nhận sự kiện trong lúc chờ nhập.
 
-**Đã chạy được** đăng ký, đăng nhập, quản lý phòng và danh mục, công bố, tham gia một phòng, tự mở theo lịch, đặt giá, cảnh báo và gia hạn 30 giây, mua ngay, chốt kết quả, chuyển món và phục hồi khi khởi động lại. Tìm kiếm, màn lịch sử cá nhân và GUI Qt thuộc mốc sau.
+**Đã chạy được** đăng ký, đăng nhập, quản lý phòng và danh mục, công bố, tham gia một phòng, tự mở theo lịch, đặt giá, cảnh báo và gia hạn 30 giây, mua ngay, chốt kết quả, chuyển món và phục hồi khi khởi động lại. Phase 4 bổ sung tìm kiếm, vào phòng từ kết quả, lịch sử và thống kê cá nhân. GUI Qt thuộc mốc tiếp theo.
 
 [Xem kịch bản đấu giá ba người](docs/phase3.md) · [Giao thức TCP](docs/protocol.md) · [Kế hoạch](PLAN.md)
 
@@ -40,13 +40,21 @@ make run
 make demo
 ```
 
-`make demo` vẫn là kiểm tra PING của phase 1. Để demo đấu giá Phase 3, giữ `make run` ở terminal server rồi mở ba terminal khác, mỗi terminal chạy:
+`make demo` vẫn là kiểm tra PING của phase 1. Để demo đấu giá, giữ `make run` ở terminal server rồi mở ba terminal khác, mỗi terminal chạy:
 
 ```bash
 make client
 ```
 
 Sau khi vào phòng bằng lựa chọn 6, dùng 15 để đặt giá và 16 để mua ngay. Dùng 13 để tải lại trạng thái phòng. Xem [kịch bản 3 người](docs/phase3.md). Không cần nhập JSON.
+
+### Tìm kiếm và thống kê trong menu C
+
+- **17. Tìm vật phẩm** — Nhập một phần tên hoặc mô tả. Có thể nhập giờ mở dự kiến từ và đến theo mẫu `YYYY-MM-DD HH:MM[:SS]`. Nhấn Enter để bỏ qua từng bộ lọc. Nhập số trong ngoặc vuông trước kết quả để vào phòng. Nếu đang ở phòng khác, dùng **7** để rời trước.
+- **18. Lịch sử và thống kê cá nhân** — Xem số món đã tham gia, đang đấu, thắng, thua, mua ngay, chỉ xem và tổng số lượt đặt giá hợp lệ. Chọn số dòng để xem các lần mình đặt giá cho món đó. Kết quả vẫn còn sau khi đăng nhập lại.
+- Hai màn hình hiển thị 10 dòng một trang. Dùng `n` để xem tiếp khi có trang sau và `0` để quay lại.
+
+**Thử với ba người.** Làm theo [demo đấu giá](docs/phase3.md), thay bước vào phòng của khách bằng lựa chọn 17. Khi khách B thắng món đầu còn khách A mua ngay món thứ hai, dùng 18 trên cả hai máy. Nếu mỗi người đều đã trả giá cho món đầu và cùng xem món thứ hai, A có một lần thua và một lần mua ngay, B có một lần thắng và một lần chỉ xem.
 
 **Lưu ý dữ liệu.** Server tự nâng cấp SQLite v1/v2 lên v3 trong transaction. Những phòng đã công bố có lịch cũ sẽ tự chạy khi server khởi động. Để demo riêng, dùng `make run DB=var/phase3-demo.db` thay cho `make run`.
 
@@ -88,6 +96,7 @@ Mỗi client nhận JSON chứa PONG và ID tương ứng. Khởi động lại 
 | `src/storage.*` | SQLite, foreign keys, transaction, migration qua `user_version`, hàm truy vấn dùng chung. |
 | `src/app.*` | Phiên, quyền, tài khoản, phòng/danh mục, snapshot và sự kiện thành viên. Chỉ event loop truy cập DB/phiên. |
 | `src/auction.*` | Lịch, bước giá, cảnh báo, mua ngay, transaction chốt kết quả và phát sự kiện. |
+| `src/queries.*` | Tìm vật phẩm, tổng hợp kết quả cá nhân và phân trang lịch sử đặt giá. |
 | `src/auth_worker.*` | Argon2id ngoài event loop, tối đa 16 yêu cầu auth chưa thu kết quả. |
 | `src/client_net.*` | Socket, framing, JSON request/response và callback event trong thư viện C dùng lại. |
 | `src/menu.c` | Menu giữ kết nối, nhập mật khẩu ẩn trên terminal, xem danh mục và nhận thông báo. |
@@ -106,6 +115,8 @@ Schema v3 gồm `server_starts`, `users`, `rooms`, `items`, `bids` và `particip
 Phase 2 thêm kiểm thử tài khoản/đổi mật khẩu, đăng nhập trùng/cạnh tranh, auth queue, kết nối bị tái sử dụng, ẩn nháp/phân quyền/khóa danh mục, thứ tự vật phẩm, snapshot/sự kiện, giới hạn một phòng, restart giữ danh mục, nâng cấp từ v1 và thao tác menu C không nhập JSON.
 
 Phase 3 bổ sung [test đấu giá](tests/test_auction.py) cho timer thật, hai người cùng trả giá, quyền hoạt động trong phòng, mua ngay, chuyển món, rollback, restart, nâng cấp v2 và thao tác menu. Chạy riêng bằng `make && python3 -m unittest discover -s tests -p test_auction.py -v`. Một ca chờ đủ 30 giây để kiểm chứng server tự chốt mà không có request.
+
+Chạy riêng [test Phase 4](tests/test_queries.py) bằng `make && python3 -m unittest discover -s tests -p test_queries.py -v`. Các ca thử bao gồm lọc giờ, tiếng Việt, quyền riêng tư, phân trang, khởi động lại server và menu C.
 
 Đọc từng byte không bảo đảm kernel tạo short write; server xử lý số byte thực tế của `send()`, giữ phần còn lại đến `POLLOUT`. Test client chậm kiểm tra khả năng phục vụ client khác và thu hồi kết nối bị nghẽn.
 
