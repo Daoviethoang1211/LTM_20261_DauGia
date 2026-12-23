@@ -8,9 +8,10 @@ import json
 import sys
 
 from PyQt5.QtWidgets import (QApplication, QHBoxLayout, QLineEdit, QPlainTextEdit, QPushButton,
-                             QVBoxLayout, QWidget)
+                             QTabWidget, QVBoxLayout, QWidget)
 
-from gui.login import LoginWidget, error_text
+from gui.history import HistoryWidget
+from gui.login import LoginWidget, PasswordChangeWidget, error_text
 from gui.network import Network
 
 
@@ -30,14 +31,23 @@ class Probe(QWidget):
         row = QHBoxLayout()
         for widget in (self.room, self.join, self.leave, self.reconnect):
             row.addWidget(widget)
+        self.history = HistoryWidget(network)
+        room_tab = QWidget()
+        room_layout = QVBoxLayout(room_tab)
+        room_layout.addLayout(row)
+        room_layout.addWidget(self.log)
+        tabs = QTabWidget()
+        tabs.addTab(room_tab, "Phòng")
+        tabs.addTab(self.history, "Lịch sử")
+        tabs.addTab(PasswordChangeWidget(network), "Đổi mật khẩu")
         layout = QVBoxLayout(self)
         layout.addWidget(self.login)
-        layout.addLayout(row)
-        layout.addWidget(self.log)
+        layout.addWidget(tabs)
         self.join.clicked.connect(self._join)
         self.leave.clicked.connect(lambda: self.network.request("ROOM_LEAVE"))
         self.reconnect.clicked.connect(self._reconnect)
         self.login.logged_in.connect(lambda uid, name: self._write(f"Đã đăng nhập {name} (#{uid})"))
+        self.login.logged_in.connect(lambda *_: self.history.refresh())
         network.connected.connect(lambda: self._connected(True))
         network.disconnected.connect(self._disconnected)
         network.reply.connect(self._reply)
@@ -72,8 +82,8 @@ class Probe(QWidget):
         self.network.request("ROOM_JOIN", {"room_id": room_id})
 
     def _reply(self, token, command, response):
-        if command in ("LOGIN", "REGISTER"):
-            return  # LoginWidget shows these
+        if command in ("LOGIN", "REGISTER", "PASSWORD_CHANGE", "HISTORY_GET"):
+            return  # these screens show their own results
         if not response["ok"]:
             self._write(f"{command}: {error_text(response)}")
         elif command == "ROOM_JOIN":

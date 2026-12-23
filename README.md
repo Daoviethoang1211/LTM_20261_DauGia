@@ -113,7 +113,7 @@ Mỗi client nhận JSON chứa PONG và ID tương ứng. Khởi động lại 
 | `src/client_net.*` | Socket, framing, JSON request/response và callback event trong thư viện C dùng lại. |
 | `src/menu.c` | Menu giữ kết nối, nhập mật khẩu ẩn trên terminal, xem danh mục và nhận thông báo. |
 | `src/client_bridge.*` | API phẳng cho ctypes: handle mờ, JSON dạng chuỗi, hàm giải phóng chuỗi, ngắt chờ an toàn khi đóng. |
-| `gui/` | PyQt5: `bridge.py` (ctypes), `network.py` (luồng mạng và signal), `login.py`, `dev_probe.py` (màn thử). |
+| `gui/` | PyQt5: `bridge.py` (ctypes), `network.py` (luồng mạng và signal), `login.py` (đăng nhập, đăng ký, đổi mật khẩu), `history.py` (thống kê và các lần đặt giá của chính mình), `dev_probe.py` (màn thử ghép các màn trên). |
 | `tests/` | Kiểm thử TCP thật và menu C, CSDL tạm, tự khởi động/dừng server. `test_log.py` đối chiếu log với SQLite và kiểm tra không lộ mật khẩu/hash/nội dung; `test_bridge.py` và `test_gui_network.py` kiểm thử cầu nối C và các màn PyQt5. |
 
 Wire format, mã lỗi và giới hạn: [docs/protocol.md](docs/protocol.md).
