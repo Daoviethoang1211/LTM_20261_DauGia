@@ -1,6 +1,6 @@
 # Kế hoạch project: Ứng dụng đấu giá trực tuyến
 
-> **Tiến độ 23/12/2026.** Đã triển khai Phase 3 và chạy đạt 37 kiểm thử tích hợp. Xem [kịch bản demo](docs/phase3.md) và [giao thức đang chạy](docs/protocol.md). Gia hạn được gửi cùng BID_ACCEPTED qua trường `extended`. Mua ngay hỗ trợ cả vật phẩm đã công bố đang chờ. Khi restart, giữ hạn đã lưu và chốt món hết hạn. Lưu người tham gia theo từng món, gồm khách xem khi đang LIVE và người mua ngay. Phase 4 đã bổ sung tìm kiếm và lịch sử cá nhân trên menu C, dùng lại schema v3. GUI chuyển sang Phase 5. Nội dung bên dưới là thiết kế ban đầu.
+> **Tiến độ 25/12/2026.** Các chức năng trong đề đã làm xong trên GUI PyQt5 (thay menu C). Xem [README](README.md), [kịch bản demo](docs/phase3.md) và [giao thức đang chạy](docs/protocol.md). So với thiết kế bên dưới, bản cuối đã rút gọn: socket chế độ chặn (không hàng đợi gửi), muốn sửa vật phẩm thì xóa rồi tạo lại (không sắp lại thứ tự), không nâng cấp schema cũ. Gia hạn được gửi cùng BID_ACCEPTED qua trường `extended`. Mua ngay hỗ trợ cả vật phẩm đã công bố đang chờ. Khi restart, giữ hạn đã lưu và chốt món hết hạn. Lưu người tham gia theo từng món, gồm khách xem khi đang LIVE và người mua ngay. Nội dung bên dưới là thiết kế ban đầu.
 
 ## 1. Căn cứ và mục tiêu
 

@@ -1,5 +1,7 @@
 # Đánh giá ứng dụng đấu giá và kế hoạch sau phase 2
 
+> Đánh giá tại thời điểm ghi bên dưới. Sau đó menu C đã bị bỏ (thay bằng GUI PyQt5) và các file server đã được gộp/gọn lại, nên đường dẫn và số dòng code nêu trong tài liệu không còn khớp.
+
 **Ngày kiểm tra 23/12/2026 · Nhánh main · Commit 03c7503**
 
 Nhóm đã có thể demo từ đăng ký đến khi hai khách cùng vào phòng xem danh mục. Mốc tiếp theo nên là **một vật phẩm tự mở, nhận giá của hai khách rồi tự chốt**. Giữ TCP, C, `poll()` và SQLite hiện có. Đây là phần cần chứng minh trước khi đầu tư thêm vào hạ tầng hoặc tính năng nâng cao.
