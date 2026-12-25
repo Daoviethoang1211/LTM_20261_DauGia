@@ -43,22 +43,6 @@ void client_interrupt(Client *client) {
     if (client) shutdown(client->fd, SHUT_RDWR);
 }
 
-int client_send(Client *client, json_object *message) {
-    const char *body = json_object_to_json_string_ext(message, JSON_C_TO_STRING_PLAIN);
-    size_t length = strlen(body), sent = 0;
-    if (length > FRAME_MAX) return -1;
-    unsigned char buffer[FRAME_MAX + 4];
-    frame_header(buffer, (uint32_t)length);
-    memcpy(buffer + 4, body, length);
-    while (sent < length + 4) {   /* send có thể chỉ gửi được một phần */
-        ssize_t n = send(client->fd, buffer + sent, length + 4 - sent, MSG_NOSIGNAL);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) return -1;
-        sent += (size_t)n;
-    }
-    return 0;
-}
-
 int client_receive(Client *client, int timeout_ms, json_object **message) {
     long long deadline = milliseconds() + timeout_ms;
     *message = NULL;
@@ -95,7 +79,7 @@ json_object *client_request(Client *client, const char *command, json_object *pa
     json_set_str(request, "type", command);
     json_set_str(request, "request_id", id);
     json_object_object_add(request, "payload", json_object_get(payload));
-    int failed = client_send(client, request);
+    int failed = frame_send(client->fd, request);
     json_object_put(request);
     if (failed) return NULL;
 

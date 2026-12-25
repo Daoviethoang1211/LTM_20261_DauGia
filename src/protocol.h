@@ -9,7 +9,8 @@
 #define FRAME_MAX 65536u
 
 uint32_t frame_length(const unsigned char *header);
-void frame_header(unsigned char *header, uint32_t length);
+/* Gửi một khung. 0 = đã gửi hết. message vẫn thuộc về người gọi. */
+int frame_send(int fd, json_object *message);
 
 /* Trả NULL nếu không phải một JSON object hợp lệ. */
 json_object *protocol_parse(const unsigned char *body, size_t length);

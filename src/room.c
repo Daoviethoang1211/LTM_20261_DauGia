@@ -13,7 +13,7 @@
 /* ---- Hàm phụ ---- */
 
 #define ROOM_SELECT "SELECT id,owner_user_id,(SELECT username FROM users WHERE id=owner_user_id) " \
-                    "AS owner_username,name,description,status,version,published_at FROM rooms "
+                    "AS owner_username,name,description,status,published_at FROM rooms "
 
 static json_object *room_row(long long room_id) {
     return db_one(ROOM_SELECT "WHERE id=?", "i", room_id);
@@ -52,32 +52,24 @@ static const char *snapshot(long long room_id, json_object **out) {
     return NULL;
 }
 
-static int bump_version(long long room_id) {
-    return db_run("UPDATE rooms SET version=version+1 WHERE id=?", "i", room_id);
-}
-
 /* Báo cho những người khác trong phòng. */
 static void member_event(const Session *who, long long room_id, const char *event) {
-    json_object *room = room_row(room_id);
-    if (!room) return;
     for (int i = 0; i < CLIENT_MAX; i++) {
         if (&sessions[i] == who || !sessions[i].connected || sessions[i].room_id != room_id) continue;
         json_object *message = json_object_new_object();
         json_set_str(message, "event", event);
         json_set_int(message, "room_id", room_id);
-        json_set_int(message, "version", json_int(room, "version"));
         json_set_int(message, "user_id", who->user_id);
         json_set_str(message, "username", who->username);
         server_send(i, message);
     }
-    json_object_put(room);
 }
 
 void leave_room(Session *s) {
     long long room_id = s->room_id;
     if (!room_id) return;
     s->room_id = 0;
-    if (bump_version(room_id) == 0) member_event(s, room_id, "MEMBER_LEFT");
+    member_event(s, room_id, "MEMBER_LEFT");
 }
 
 /* Đọc payload.room_id và quyền của người gọi. Phòng nháp của người khác coi như không có. */
@@ -140,8 +132,7 @@ const char *room_join(Session *s, json_object *in, json_object **out) {
     if (error) return error;
     if (s->room_id && s->room_id != room_id) return "ALREADY_IN_ROOM";   /* chỉ ở 1 phòng */
     if (!s->room_id) {
-        if (db_begin()) return "DATABASE_ERROR";
-        if (db_end(bump_version(room_id) || auction_join(room_id, s->user_id))) return "DATABASE_ERROR";
+        if (auction_join(room_id, s->user_id)) return "DATABASE_ERROR";
         s->room_id = room_id;
         member_event(s, room_id, "MEMBER_JOINED");
     }
@@ -172,48 +163,13 @@ const char *room_publish(Session *s, json_object *in, json_object **out) {
     }
     json_object_put(items);
     if (!valid) return "INVALID_CATALOG";
-    if (db_run("UPDATE rooms SET status='PUBLISHED',published_at=?,version=version+1 WHERE id=?",
+    if (db_run("UPDATE rooms SET status='PUBLISHED',published_at=? WHERE id=?",
                "ii", now, room_id)) return "DATABASE_ERROR";
     auction_reschedule();
     return snapshot(room_id, out);
 }
 
 /* ---- Vật phẩm ---- */
-
-const char *item_list(Session *s, json_object *in, json_object **out) {
-    long long room_id;
-    int owner, draft;
-    const char *error = find_room(s, in, &room_id, &owner, &draft);
-    if (error) return error;
-    json_object *items = items_of(room_id);
-    if (!items) return "DATABASE_ERROR";
-    *out = json_object_new_object();
-    json_object_object_add(*out, "items", items);
-    json_set_int(*out, "server_time_ms", now_ms());
-    return NULL;
-}
-
-static int item_exists(long long room_id, long long item_id) {
-    json_object *row = db_one("SELECT id FROM items WHERE id=? AND room_id=?", "ii", item_id, room_id);
-    json_object_put(row);
-    return row != NULL;
-}
-
-typedef struct {
-    const char *title, *description;
-    long long starting_price, buy_now_price, planned_start, duration;
-} ItemFields;
-
-static int read_item(json_object *in, ItemFields *f) {
-    f->title = arg_text(in, "title", 1, 120);
-    f->description = arg_text(in, "description", 0, 512);
-    f->starting_price = arg_number(in, "starting_price_vnd", 0, PRICE_MAX);
-    f->buy_now_price = arg_number(in, "buy_now_price_vnd", 1, PRICE_MAX);
-    f->planned_start = arg_number(in, "planned_start_at", 1, 253402300799LL);
-    f->duration = arg_number(in, "duration_sec", 30, 86400);
-    return f->title && f->description && f->starting_price >= 0 && f->buy_now_price > f->starting_price &&
-           f->planned_start >= 0 && f->duration >= 0;
-}
 
 /* Vật phẩm mới được xếp vào cuối hàng đợi. */
 const char *item_create(Session *s, json_object *in, json_object **out) {
@@ -226,83 +182,32 @@ const char *item_create(Session *s, json_object *in, json_object **out) {
     long long count = json_int(queue, "count"), position = json_int(queue, "last") + 1;
     json_object_put(queue);
     if (count >= ITEM_MAX) return "CATALOG_FULL";
-    ItemFields f;
-    if (!read_item(in, &f)) return "INVALID_REQUEST";
-    if (db_begin()) return "DATABASE_ERROR";
-    int failed = db_run("INSERT INTO items(room_id,title,description,starting_price_vnd,buy_now_price_vnd,"
-                        "planned_start_at,duration_sec,queue_position) VALUES(?,?,?,?,?,?,?,?)", "issiiiii",
-                        room_id, f.title, f.description, f.starting_price, f.buy_now_price,
-                        f.planned_start, f.duration, position);
-    long long item_id = sqlite3_last_insert_rowid(db);
-    if (db_end(failed || bump_version(room_id))) return "DATABASE_ERROR";
-    *out = json_object_new_object();
-    json_set_int(*out, "item_id", item_id);
-    return NULL;
-}
 
-/* Phòng nháp của mình và payload.item_id thuộc phòng đó. */
-static const char *find_own_item(Session *s, json_object *in, long long *room_id, long long *item_id) {
-    const char *error = find_own_draft(s, in, room_id);
-    if (error) return error;
-    *item_id = arg_number(in, "item_id", 1, LLONG_MAX);
-    if (*item_id < 0) return "INVALID_REQUEST";
-    return item_exists(*room_id, *item_id) ? NULL : "NOT_FOUND";
-}
-
-const char *item_update(Session *s, json_object *in, json_object **out) {
-    long long room_id, item_id;
-    const char *error = find_own_item(s, in, &room_id, &item_id);
-    if (error) return error;
-    ItemFields f;
-    if (!read_item(in, &f)) return "INVALID_REQUEST";
-    if (db_begin()) return "DATABASE_ERROR";
-    int failed = db_run("UPDATE items SET title=?,description=?,starting_price_vnd=?,buy_now_price_vnd=?,"
-                        "planned_start_at=?,duration_sec=? WHERE id=?", "ssiiiii", f.title, f.description,
-                        f.starting_price, f.buy_now_price, f.planned_start, f.duration, item_id);
-    if (db_end(failed || bump_version(room_id))) return "DATABASE_ERROR";
+    const char *title = arg_text(in, "title", 1, 120), *description = arg_text(in, "description", 0, 512);
+    long long starting_price = arg_number(in, "starting_price_vnd", 0, PRICE_MAX);
+    long long buy_now_price = arg_number(in, "buy_now_price_vnd", 1, PRICE_MAX);
+    long long planned_start = arg_number(in, "planned_start_at", 1, 253402300799LL);
+    long long duration = arg_number(in, "duration_sec", 30, 86400);
+    if (!title || !description || starting_price < 0 || buy_now_price <= starting_price ||
+        planned_start < 0 || duration < 0) return "INVALID_REQUEST";
+    if (db_run("INSERT INTO items(room_id,title,description,starting_price_vnd,buy_now_price_vnd,"
+               "planned_start_at,duration_sec,queue_position) VALUES(?,?,?,?,?,?,?,?)", "issiiiii",
+               room_id, title, description, starting_price, buy_now_price, planned_start, duration,
+               position)) return "DATABASE_ERROR";
     *out = json_object_new_object();
-    json_set_int(*out, "item_id", item_id);
+    json_set_int(*out, "item_id", sqlite3_last_insert_rowid(db));
     return NULL;
 }
 
 const char *item_delete(Session *s, json_object *in, json_object **out) {
     (void)out;
-    long long room_id, item_id;
-    const char *error = find_own_item(s, in, &room_id, &item_id);
-    if (error) return error;
-    if (db_begin()) return "DATABASE_ERROR";
-    int failed = db_run("DELETE FROM items WHERE id=?", "i", item_id);
-    return db_end(failed || bump_version(room_id)) ? "DATABASE_ERROR" : NULL;
-}
-
-/* item_ids phải liệt kê mỗi vật phẩm của phòng đúng một lần. */
-static int valid_order(long long room_id, json_object *ids) {
-    json_object *row = db_one("SELECT count(*) AS count FROM items WHERE room_id=?", "i", room_id);
-    long long count = row ? json_int(row, "count") : -1;
-    json_object_put(row);
-    if (!json_object_is_type(ids, json_type_array) || (long long)json_object_array_length(ids) != count) return 0;
-    for (size_t i = 0; i < (size_t)count; i++) {
-        json_object *id = json_object_array_get_idx(ids, i);
-        if (!json_object_is_type(id, json_type_int) || !item_exists(room_id, json_object_get_int64(id))) return 0;
-        for (size_t j = 0; j < i; j++)
-            if (json_object_get_int64(json_object_array_get_idx(ids, j)) == json_object_get_int64(id)) return 0;
-    }
-    return 1;
-}
-
-const char *item_reorder(Session *s, json_object *in, json_object **out) {
-    (void)out;
     long long room_id;
     const char *error = find_own_draft(s, in, &room_id);
     if (error) return error;
-    json_object *ids = json_get(in, "item_ids");
-    if (!valid_order(room_id, ids)) return "INVALID_REQUEST";
-    if (db_begin()) return "DATABASE_ERROR";
-    int failed = 0;
-    for (size_t i = 0; i < json_object_array_length(ids) && !failed; i++)
-        failed = db_run("UPDATE items SET queue_position=? WHERE id=?", "ii", (long long)i + 1,
-                        (long long)json_object_get_int64(json_object_array_get_idx(ids, i)));
-    return db_end(failed || bump_version(room_id)) ? "DATABASE_ERROR" : NULL;
+    long long item_id = arg_number(in, "item_id", 1, LLONG_MAX);
+    if (item_id < 0) return "INVALID_REQUEST";
+    if (db_run("DELETE FROM items WHERE id=? AND room_id=?", "ii", item_id, room_id)) return "DATABASE_ERROR";
+    return sqlite3_changes(db) ? NULL : "NOT_FOUND";
 }
 
 /* ---- Tìm kiếm và lịch sử ---- */

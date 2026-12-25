@@ -104,9 +104,6 @@ static void contains_text(sqlite3_context *ctx, int argc, sqlite3_value **argv) 
 }
 
 static const char *SCHEMA =
-    "CREATE TABLE IF NOT EXISTS server_starts ("
-    "  id INTEGER PRIMARY KEY,"
-    "  started_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')));"
     "CREATE TABLE IF NOT EXISTS users ("
     "  id INTEGER PRIMARY KEY,"
     "  username TEXT NOT NULL UNIQUE,"
@@ -118,7 +115,6 @@ static const char *SCHEMA =
     "  name TEXT NOT NULL,"
     "  description TEXT NOT NULL,"
     "  status TEXT NOT NULL DEFAULT 'DRAFT' CHECK(status IN ('DRAFT','PUBLISHED','ACTIVE','FINISHED')),"
-    "  version INTEGER NOT NULL DEFAULT 0,"
     "  published_at INTEGER,"
     "  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')));"
     "CREATE TABLE IF NOT EXISTS items ("
@@ -131,71 +127,42 @@ static const char *SCHEMA =
     "  planned_start_at INTEGER NOT NULL CHECK(planned_start_at>0),"
     "  duration_sec INTEGER NOT NULL CHECK(duration_sec BETWEEN 30 AND 86400),"
     "  queue_position INTEGER NOT NULL,"
-    "  status TEXT NOT NULL DEFAULT 'QUEUED');"
-    "CREATE INDEX IF NOT EXISTS items_room_order ON items(room_id,queue_position);"
-    "CREATE INDEX IF NOT EXISTS rooms_owner ON rooms(owner_user_id);";
-
-/* Schema v3: thêm phần đấu giá. CSDL tạo từ bản cũ được nâng cấp, giữ nguyên dữ liệu. */
-static const char *UPGRADE_V3 =
-    "ALTER TABLE items ADD COLUMN started_at_ms INTEGER;"
-    "ALTER TABLE items ADD COLUMN deadline_ms INTEGER;"
-    "ALTER TABLE items ADD COLUMN warned INTEGER NOT NULL DEFAULT 0;"
-    "ALTER TABLE items ADD COLUMN current_price_vnd INTEGER;"
-    "ALTER TABLE items ADD COLUMN leader_user_id INTEGER REFERENCES users(id);"
-    "ALTER TABLE items ADD COLUMN winner_user_id INTEGER REFERENCES users(id);"
-    "ALTER TABLE items ADD COLUMN final_price_vnd INTEGER;"
-    "ALTER TABLE items ADD COLUMN finish_method TEXT;"
-    "ALTER TABLE items ADD COLUMN finished_at_ms INTEGER;"
-    "CREATE UNIQUE INDEX one_live_item ON items(room_id) WHERE status='LIVE';"
-    "CREATE TABLE bids ("
+    "  status TEXT NOT NULL DEFAULT 'QUEUED',"
+    "  started_at_ms INTEGER,"
+    "  deadline_ms INTEGER,"
+    "  warned INTEGER NOT NULL DEFAULT 0,"
+    "  current_price_vnd INTEGER,"
+    "  leader_user_id INTEGER REFERENCES users(id),"
+    "  winner_user_id INTEGER REFERENCES users(id),"
+    "  final_price_vnd INTEGER,"
+    "  finish_method TEXT,"
+    "  finished_at_ms INTEGER);"
+    "CREATE TABLE IF NOT EXISTS bids ("
     "  id INTEGER PRIMARY KEY,"
     "  item_id INTEGER NOT NULL REFERENCES items(id),"
     "  user_id INTEGER NOT NULL REFERENCES users(id),"
     "  amount_vnd INTEGER NOT NULL,"
     "  created_at_ms INTEGER NOT NULL);"
-    "CREATE INDEX bids_by_item ON bids(item_id,id);"
-    "CREATE TABLE participations ("
+    "CREATE TABLE IF NOT EXISTS participations ("
     "  item_id INTEGER NOT NULL REFERENCES items(id),"
     "  user_id INTEGER NOT NULL REFERENCES users(id),"
     "  PRIMARY KEY(item_id,user_id));"
-    "PRAGMA user_version=3;";
+    "CREATE INDEX IF NOT EXISTS items_room_order ON items(room_id,queue_position);"
+    "CREATE INDEX IF NOT EXISTS rooms_owner ON rooms(owner_user_id);"
+    "CREATE INDEX IF NOT EXISTS bids_by_item ON bids(item_id,id);"
+    "CREATE UNIQUE INDEX IF NOT EXISTS one_live_item ON items(room_id) WHERE status='LIVE';";
 
-static int execute_script(const char *sql) {
-    return sqlite3_exec(db, sql, NULL, NULL, NULL) == SQLITE_OK ? 0 : -1;
-}
-
-long long db_open(const char *path) {
-    if (sqlite3_open(path, &db) != SQLITE_OK) goto fail;
-    sqlite3_busy_timeout(db, 250);
-    if (!setlocale(LC_CTYPE, "C.UTF-8") ||
-        sqlite3_create_function(db, "contains_text", 2, SQLITE_UTF8 | SQLITE_DETERMINISTIC,
-                                NULL, contains_text, NULL, NULL) != SQLITE_OK ||
-        execute_script("PRAGMA foreign_keys=ON")) goto fail;
-
-    json_object *row = db_one("PRAGMA user_version", "");
-    if (!row) goto fail;
-    long long version = json_int(row, "user_version");
-    json_object_put(row);
-    if (version > 3) {
-        fprintf(stderr, "storage: database schema is newer than server\n");
-        goto close_db;
+int db_open(const char *path) {
+    if (sqlite3_open(path, &db) == SQLITE_OK) {
+        sqlite3_busy_timeout(db, 250);
+        if (setlocale(LC_CTYPE, "C.UTF-8") &&
+            sqlite3_create_function(db, "contains_text", 2, SQLITE_UTF8 | SQLITE_DETERMINISTIC,
+                                    NULL, contains_text, NULL, NULL) == SQLITE_OK &&
+            sqlite3_exec(db, "PRAGMA foreign_keys=ON", NULL, NULL, NULL) == SQLITE_OK &&
+            sqlite3_exec(db, SCHEMA, NULL, NULL, NULL) == SQLITE_OK)
+            return 0;
     }
-
-    /* Tạo, nâng cấp và ghi lần khởi động trong cùng một transaction. */
-    if (db_begin()) goto fail;
-    int failed = execute_script(SCHEMA) || (version < 3 && execute_script(UPGRADE_V3)) ||
-                 db_run("INSERT INTO server_starts DEFAULT VALUES", "");
-    if (failed) fprintf(stderr, "storage: %s\n", sqlite3_errmsg(db));
-    if (db_end(failed)) goto close_db;
-
-    row = db_one("SELECT count(*) AS starts FROM server_starts", "");
-    if (!row) goto fail;
-    long long starts = json_int(row, "starts");
-    json_object_put(row);
-    return starts;
-fail:
     fprintf(stderr, "storage: %s\n", sqlite3_errmsg(db));
-close_db:
     sqlite3_close(db);
     db = NULL;
     return -1;

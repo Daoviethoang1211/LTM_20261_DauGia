@@ -1,8 +1,7 @@
 #include "protocol.h"
 #include <arpa/inet.h>
-#include <math.h>
-#include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 
 uint32_t frame_length(const unsigned char *header) {
     uint32_t n;
@@ -10,9 +9,17 @@ uint32_t frame_length(const unsigned char *header) {
     return ntohl(n);
 }
 
-void frame_header(unsigned char *header, uint32_t length) {
-    uint32_t n = htonl(length);
-    memcpy(header, &n, sizeof n);
+int frame_send(int fd, json_object *message) {
+    const char *body = json_object_to_json_string_ext(message, JSON_C_TO_STRING_PLAIN);
+    size_t length = strlen(body);
+    if (length > FRAME_MAX) return -1;
+    unsigned char frame[FRAME_MAX + 4];
+    uint32_t header = htonl((uint32_t)length);
+    memcpy(frame, &header, 4);
+    memcpy(frame + 4, body, length);
+    /* Socket chặn: send chờ đến khi gửi hết. Gửi được ít hơn nghĩa là đã quá SO_SNDTIMEO,
+     * coi như kết nối hỏng (không gửi lại, để một người đọc chậm không giữ server lâu). */
+    return send(fd, frame, length + 4, MSG_NOSIGNAL) == (ssize_t)(length + 4) ? 0 : -1;
 }
 
 int json_has(json_object *object, const char *key) {
@@ -61,72 +68,17 @@ json_object *protocol_error(json_object *id, const char *code) {
     return reply;
 }
 
-/* Từ chối byte UTF-8 sai, mã viết dài hơn cần thiết và nửa cặp surrogate. */
-static int valid_utf8(const unsigned char *s, size_t length) {
-    size_t i = 0;
-    while (i < length) {
-        unsigned int first = s[i++], value;
-        size_t extra;
-        if (first < 0x80) continue;
-        if (first >= 0xc2 && first <= 0xdf) extra = 1;
-        else if (first >= 0xe0 && first <= 0xef) extra = 2;
-        else if (first >= 0xf0 && first <= 0xf4) extra = 3;
-        else return 0;
-        if (length - i < extra) return 0;
-        value = first & (0x3fu >> extra);
-        for (size_t k = 0; k < extra; k++, i++) {
-            if ((s[i] & 0xc0) != 0x80) return 0;
-            value = value << 6 | (s[i] & 0x3fu);
-        }
-        if (extra == 2 && (value < 0x800 || (value >= 0xd800 && value <= 0xdfff))) return 0;
-        if (extra == 3 && (value < 0x10000 || value > 0x10ffff)) return 0;
-    }
-    return 1;
-}
-
-/* JSON không có NaN/Infinity, nhưng số quá lớn (1e999) vẫn thành vô cực. */
-static int finite_numbers(json_object *value) {
-    if (json_object_is_type(value, json_type_double)) return isfinite(json_object_get_double(value));
-    if (json_object_is_type(value, json_type_array)) {
-        for (size_t i = 0; i < json_object_array_length(value); i++)
-            if (!finite_numbers(json_object_array_get_idx(value, i))) return 0;
-    } else if (json_object_is_type(value, json_type_object)) {
-        json_object_object_foreach(value, key, member) {
-            (void)key;
-            if (!finite_numbers(member)) return 0;
-        }
-    }
-    return 1;
-}
-
-/* Parse đúng một JSON, phía sau chỉ được có khoảng trắng. */
-static json_object *parse_one(const char *text, size_t length, int flags) {
+/* Đúng một JSON object, phía sau chỉ được có khoảng trắng. */
+json_object *protocol_parse(const unsigned char *body, size_t length) {
+    if (!length || length > FRAME_MAX) return NULL;
     json_tokener *tokener = json_tokener_new();
     if (!tokener) return NULL;
-    json_tokener_set_flags(tokener, flags);
-    json_object *value = json_tokener_parse_ex(tokener, text, (int)length);
-    size_t end = json_tokener_get_parse_end(tokener);
-    int ok = json_tokener_get_error(tokener) == json_tokener_success;
-    while (end < length && text[end] && strchr(" \t\r\n", text[end])) end++;
+    json_tokener_set_flags(tokener, JSON_TOKENER_VALIDATE_UTF8);
+    json_object *value = json_tokener_parse_ex(tokener, (const char *)body, (int)length);
+    int ok = json_tokener_get_error(tokener) == json_tokener_success &&
+             json_tokener_get_parse_end(tokener) == length;
     json_tokener_free(tokener);
-    if (ok && end == length) return value;
-    json_object_put(value);
-    return NULL;
-}
-
-json_object *protocol_parse(const unsigned char *body, size_t length) {
-    if (!length || length > FRAME_MAX || !valid_utf8(body, length)) return NULL;
-    /* json-c 0.18 ở chế độ strict từ chối mọi byte ngoài ASCII. Vì vậy kiểm tra cú pháp
-     * trên một bản sao đã thay các byte đó bằng 'x', đạt rồi mới parse bản gốc. */
-    char *ascii = malloc(length);
-    if (!ascii) return NULL;
-    for (size_t i = 0; i < length; i++) ascii[i] = body[i] < 0x80 ? (char)body[i] : 'x';
-    json_object *checked = parse_one(ascii, length, JSON_TOKENER_STRICT);
-    free(ascii);
-    if (!checked) return NULL;
-    json_object_put(checked);
-    json_object *value = parse_one((const char *)body, length, 0);
-    if (json_object_is_type(value, json_type_object) && finite_numbers(value)) return value;
+    if (ok && json_object_is_type(value, json_type_object)) return value;
     json_object_put(value);
     return NULL;
 }

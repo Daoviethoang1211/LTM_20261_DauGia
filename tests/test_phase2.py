@@ -107,38 +107,58 @@ class Phase2Tests(AuctionFixture):
         self.assertNotIn(PASSWORD, logs)
         self.assertNotIn("new-password-123", logs)
 
+    def test_pipelined_passwords_do_not_block_other_clients(self):
+        other, sender = self.peer(), self.peer()
+        sender.sock.sendall(b"".join(
+            frame({"type": "REGISTER", "request_id": str(i), "payload": {"username": f"bulk{i}", "password": PASSWORD}})
+            for i in range(40)))
+        time.sleep(0.2)
+        started = time.monotonic()
+        other.ok("PING")
+        self.assertLess(time.monotonic() - started, 1.0)
+        self.assertEqual([response(sender.sock)["request_id"] for _ in range(40)], [str(i) for i in range(40)])
+
+    def test_control_characters_are_rejected(self):
+        peer = self.peer("owner")
+        for bad in ("\n", "\x1b", "\x7f", "\x9b"):
+            self.denied(peer, "ROOM_CREATE", "INVALID_REQUEST", name="Phòng" + bad, description="x")
+        peer.ok("ROOM_CREATE", name="Phòng ¡ \xa0", description="x")
+
     def test_draft_privacy_and_catalog_permissions(self):
         owner, guest = self.peer("owner"), self.peer("guest")
         room_id, item_id = self.room(owner, publish=False)
         self.assertEqual(guest.ok("ROOM_LIST")["rooms"], [])
-        for command in ("ROOM_DETAIL", "ROOM_JOIN", "ROOM_SNAPSHOT", "ITEM_LIST", "ROOM_PUBLISH"):
+        for command in ("ROOM_DETAIL", "ROOM_JOIN", "ROOM_PUBLISH"):
             self.denied(guest, command, "NOT_FOUND", room_id=room_id)
         self.denied(guest, "ITEM_DELETE", "NOT_FOUND", room_id=room_id, item_id=item_id)
         owner.ok("ROOM_PUBLISH", room_id=room_id)
         self.assertEqual(len(guest.ok("ROOM_LIST")["rooms"]), 1)
-        self.assertEqual(guest.ok("ITEM_LIST", room_id=room_id)["items"][0]["title"], "Vật phẩm đấu giá")
+        self.assertEqual(guest.ok("ROOM_DETAIL", room_id=room_id)["items"][0]["title"], "Vật phẩm đấu giá")
         self.denied(guest, "ITEM_DELETE", "FORBIDDEN", room_id=room_id, item_id=item_id)
         self.denied(owner, "ITEM_DELETE", "ROOM_LOCKED", room_id=room_id, item_id=item_id)
         self.denied(owner, "ROOM_PUBLISH", "ROOM_LOCKED", room_id=room_id)
 
-    def test_item_update_delete_reorder_and_atomic_validation(self):
+    def test_item_delete_only_touches_own_catalog(self):
         owner = self.peer("owner")
         room_id, first = self.room(owner, publish=False)
         second = self.item(owner, room_id, title="Thứ hai")
+        owner.ok("ITEM_DELETE", room_id=room_id, item_id=first)
         third = self.item(owner, room_id, title="Thứ ba")
-        owner.ok("ITEM_REORDER", room_id=room_id, item_ids=[third, first, second])
-        before = owner.ok("ITEM_LIST", room_id=room_id)["items"]
-        self.assertEqual([i["id"] for i in before], [third, first, second])
-        self.denied(owner, "ITEM_REORDER", "INVALID_REQUEST", room_id=room_id, item_ids=[first, first, third])
-        self.assertEqual(owner.ok("ITEM_LIST", room_id=room_id)["items"], before)
-        owner.ok("ITEM_UPDATE", room_id=room_id, item_id=first, title="Đã sửa", description="",
-                 starting_price_vnd=200000, buy_now_price_vnd=700000,
-                 planned_start_at=int(time.time()) + 86400, duration_sec=90)
-        owner.ok("ITEM_DELETE", room_id=room_id, item_id=second)
-        self.assertEqual(len(owner.ok("ITEM_LIST", room_id=room_id)["items"]), 2)
+        items = owner.ok("ROOM_DETAIL", room_id=room_id)["items"]
+        self.assertEqual([i["id"] for i in items], [second, third])
         other, other_item = self.room(owner, publish=False)
         self.denied(owner, "ITEM_DELETE", "NOT_FOUND", room_id=room_id, item_id=other_item)
-        self.assertEqual(len(owner.ok("ITEM_LIST", room_id=other)["items"]), 1)
+        self.assertEqual(len(owner.ok("ROOM_DETAIL", room_id=other)["items"]), 1)
+
+    def test_trimmed_protocol(self):
+        owner = self.peer("owner")
+        room_id, item_id = self.room(owner, publish=False)
+        for command in ("ROOM_SNAPSHOT", "ITEM_LIST", "ITEM_UPDATE", "ITEM_REORDER"):
+            self.denied(owner, command, "UNKNOWN_COMMAND", room_id=room_id, item_id=item_id)
+        self.assertNotIn("version", owner.ok("ROOM_DETAIL", room_id=room_id)["room"])
+        self.assertNotIn("server_start_count", owner.ok("PING"))
+        with contextlib.closing(sqlite3.connect(Path(self.directory.name) / "test.db")) as db:
+            self.assertIsNone(db.execute("SELECT 1 FROM sqlite_master WHERE name='server_starts'").fetchone())
 
     def test_publish_validation_and_item_bounds(self):
         owner = self.peer("owner")
@@ -152,7 +172,21 @@ class Phase2Tests(AuctionFixture):
                         planned_start_at=int(time.time()) + 3600, duration_sec=60)
         self.assertEqual(owner.ok("ROOM_DETAIL", room_id=room_id)["room"]["status"], "DRAFT")
 
-    def test_membership_events_snapshot_and_single_room(self):
+    def test_largest_catalog_still_fits_in_one_frame(self):
+        owner, guest = self.peer("o" * 32), self.peer("g" * 32)
+        room_id = owner.ok("ROOM_CREATE", name='"' * 120, description='"' * 512)["id"]
+        items = [self.item(owner, room_id, title='"' * 120, description="/" * 512,
+                           starting_price_vnd=10**15 - 1, buy_now_price_vnd=10**15) for _ in range(30)]
+        owner.ok("ROOM_PUBLISH", room_id=room_id)
+        guest.ok("ROOM_JOIN", room_id=room_id)
+        for item_id in items:
+            guest.ok("BUY_NOW", item_id=item_id)
+        reply = guest.call("ROOM_DETAIL", room_id=room_id)
+        self.assertTrue(reply["ok"], reply.get("error_code"))
+        # Keep room for the 63 members this test does not log in (about 80 bytes each).
+        self.assertLess(len(frame(reply)), 65536 - 63 * 80)
+
+    def test_membership_events_and_single_room(self):
         owner, guest, other = self.peer("owner"), self.peer("guest"), self.peer("other")
         room_id, _ = self.room(owner)
         second, _ = self.room(owner)
@@ -160,13 +194,12 @@ class Phase2Tests(AuctionFixture):
         joined = guest.ok("ROOM_JOIN", room_id=room_id)
         self.assertEqual(len(joined["members"]), 1)
         other.ok("ROOM_JOIN", room_id=room_id)
-        snap = guest.ok("ROOM_SNAPSHOT", room_id=room_id)
+        snap = guest.ok("ROOM_DETAIL", room_id=room_id)
         self.assertEqual(len(snap["members"]), 2)
         self.assertEqual(guest.events[-1]["event"], "MEMBER_JOINED")
-        self.assertGreater(guest.events[-1]["version"], joined["room"]["version"])
         self.denied(guest, "ROOM_JOIN", "ALREADY_IN_ROOM", room_id=second)
         other.ok("LOGOUT")
-        self.assertEqual(len(guest.ok("ROOM_SNAPSHOT", room_id=room_id)["members"]), 1)
+        self.assertEqual(len(guest.ok("ROOM_DETAIL", room_id=room_id)["members"]), 1)
         self.assertEqual(guest.events[-1]["event"], "MEMBER_LEFT")
         guest.ok("ROOM_LEAVE")
         guest.ok("ROOM_JOIN", room_id=second)
@@ -184,7 +217,7 @@ class Phase2Tests(AuctionFixture):
                 break
             time.sleep(0.05)
         self.assertTrue(result["ok"], result)
-        self.assertEqual(len(owner.ok("ROOM_SNAPSHOT", room_id=room_id)["members"]), 1)
+        self.assertEqual(len(owner.ok("ROOM_DETAIL", room_id=room_id)["members"]), 1)
         self.assertEqual(owner.events[-1]["event"], "MEMBER_LEFT")
 
     def test_pipelined_auth_keeps_response_order(self):
@@ -211,18 +244,6 @@ class Phase2Tests(AuctionFixture):
         self.assertEqual(snap["members"], [])
         self.assertEqual(snap["room"]["status"], "PUBLISHED")
 
-    def test_phase1_database_upgrade_preserves_existing_rows(self):
-        with tempfile.TemporaryDirectory(prefix="ltm-v1-") as directory:
-            path = Path(directory) / "test.db"
-            with contextlib.closing(sqlite3.connect(path)) as db:
-                db.executescript("CREATE TABLE server_starts(id INTEGER PRIMARY KEY, started_at TEXT DEFAULT 'old');"
-                                 "INSERT INTO server_starts(id) VALUES(7); PRAGMA user_version=1;")
-            server = Server(directory)
-            server.close()
-            with contextlib.closing(sqlite3.connect(path)) as db:
-                self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 3)
-                self.assertEqual(db.execute("SELECT started_at FROM server_starts WHERE id=7").fetchone()[0], "old")
-
     def test_two_simultaneous_logins_only_one_wins(self):
         owner = self.peer("alice")
         owner.ok("LOGOUT")
@@ -245,16 +266,6 @@ class Phase2Tests(AuctionFixture):
         self.denied(fresh, "ROOM_LIST", "AUTH_REQUIRED")
         self.assertEqual(fresh.ok("PING")["message"], "PONG")
 
-    def test_item_and_version_change_roll_back_together(self):
-        owner = self.peer("owner")
-        room_id, _ = self.room(owner, publish=False)
-        with contextlib.closing(sqlite3.connect(Path(self.directory.name) / "test.db")) as db:
-            db.executescript("CREATE TRIGGER reject_version BEFORE UPDATE OF version ON rooms "
-                             "BEGIN SELECT RAISE(ABORT, 'rollback test'); END;")
-        before = owner.ok("ITEM_LIST", room_id=room_id)["items"]
-        self.denied(owner, "ITEM_DELETE", "DATABASE_ERROR", room_id=room_id, item_id=before[0]["id"])
-        self.assertEqual(owner.ok("ITEM_LIST", room_id=room_id)["items"], before)
-
     def test_largest_escaped_catalog_still_fits_snapshot_frame(self):
         owner = self.peer("owner")
         room_id = owner.ok("ROOM_CREATE", name='"'*120, description='"'*512)["id"]
@@ -263,6 +274,8 @@ class Phase2Tests(AuctionFixture):
         self.denied(owner, "ITEM_CREATE", "CATALOG_FULL", room_id=room_id)
         snap = owner.ok("ROOM_PUBLISH", room_id=room_id)
         self.assertEqual(len(snap["items"]), 30)
+
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

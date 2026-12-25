@@ -10,23 +10,12 @@
 #define WARNING_MS 30000LL   /* cảnh báo và gia hạn trong 30 giây cuối */
 #define MIN_STEP 10000LL     /* bước giá tối thiểu (VND) */
 
-static long long clock_offset_ms;
 static long long next_due_ms;   /* chưa đến mốc này thì không cần hỏi CSDL */
 
-static long long clock_ms(clockid_t clock) {
-    struct timespec ts;
-    clock_gettime(clock, &ts);
-    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
-}
-
-void auction_init(void) {
-    clock_offset_ms = clock_ms(CLOCK_REALTIME) - clock_ms(CLOCK_MONOTONIC);
-    next_due_ms = 0;
-}
-
-/* Giờ thực, nhưng không nhảy khi ai đó chỉnh đồng hồ máy. */
 long long now_ms(void) {
-    return clock_offset_ms + clock_ms(CLOCK_MONOTONIC);
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
 void auction_reschedule(void) {
@@ -49,7 +38,7 @@ int auction_join(long long room_id, long long user_id) {
  * Trả sự kiện đã gửi; NULL nếu lỗi (người gọi phải rollback). */
 static json_object *commit_and_notify(long long room_id, long long item_id, const char *name,
                                       long long now, int extended) {
-    if (db_run("UPDATE rooms SET version=version+1, status=CASE "
+    if (db_run("UPDATE rooms SET status=CASE "
                "WHEN NOT EXISTS(SELECT 1 FROM items WHERE room_id=rooms.id AND status IN ('LIVE','QUEUED')) "
                "THEN 'FINISHED' "
                "WHEN EXISTS(SELECT 1 FROM items WHERE room_id=rooms.id AND status='LIVE') THEN 'ACTIVE' "
@@ -57,7 +46,7 @@ static json_object *commit_and_notify(long long room_id, long long item_id, cons
     json_object *event = db_one(
         "SELECT i.room_id,i.id AS item_id,i.title,i.status,i.started_at_ms,i.deadline_ms,"
         "i.current_price_vnd,i.leader_user_id,i.winner_user_id,i.final_price_vnd,i.finish_method,"
-        "i.finished_at_ms,r.version,r.status AS room_status," ITEM_NAMES " FROM items i JOIN rooms r ON i.room_id=r.id "
+        "i.finished_at_ms,r.status AS room_status," ITEM_NAMES " FROM items i JOIN rooms r ON i.room_id=r.id "
         "WHERE i.id=?", "i", item_id);
     if (!event || db_run("COMMIT", "")) {
         json_object_put(event);

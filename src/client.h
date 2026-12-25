@@ -19,7 +19,6 @@ void client_close(Client *client);
 /* Đánh thức request/receive đang chờ. Là hàm duy nhất được gọi từ luồng khác. */
 void client_interrupt(Client *client);
 
-int client_send(Client *client, json_object *message);   /* 0 = đã gửi hết */
 /* 1: có message (người gọi giải phóng), 0: hết giờ chờ, -1: mất kết nối. */
 int client_receive(Client *client, int timeout_ms, json_object **message);
 /* Gửi lệnh và chờ đúng phản hồi của nó; sự kiện đến trước được chuyển cho callback.

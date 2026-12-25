@@ -5,7 +5,7 @@
     network.close()                       stop safely, also while a request is waiting
     connected()
     reply(token, command, response)       response has ok, data or error_code
-    event(message)                        message has event, room_id, version
+    event(message)                        message has event, room_id
     disconnected(reason)
 
 Signals are emitted on the network thread; Qt queues them to slots of objects living on the GUI thread.

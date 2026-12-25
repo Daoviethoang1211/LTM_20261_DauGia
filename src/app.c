@@ -5,7 +5,6 @@
 #include <string.h>
 
 Session sessions[CLIENT_MAX];
-static long long starts;
 
 const char *arg_text(json_object *in, const char *key, size_t minimum, size_t maximum) {
     json_object *value = json_get(in, key);
@@ -14,8 +13,10 @@ const char *arg_text(json_object *in, const char *key, size_t minimum, size_t ma
     size_t length = (size_t)json_object_get_string_len(value);
     if (length < minimum || length > maximum || strlen(s) != length) return NULL;
     /* Không nhận ký tự điều khiển: chúng có thể làm hỏng terminal hoặc log. */
-    for (size_t i = 0; i < length; i++)
-        if ((unsigned char)s[i] < 32 || s[i] == 127) return NULL;
+    for (size_t i = 0; i < length; i++) {
+        unsigned char c = (unsigned char)s[i], next = (unsigned char)s[i + 1];
+        if (c < 32 || c == 127 || (c == 0xC2 && next >= 0x80 && next <= 0x9F)) return NULL;
+    }
     return s;
 }
 
@@ -112,24 +113,18 @@ static const struct {
     {"ROOM_CREATE", room_create, 1},
     {"ROOM_LIST", room_list, 1},
     {"ROOM_DETAIL", room_detail, 1},
-    {"ROOM_SNAPSHOT", room_detail, 1},
     {"ROOM_JOIN", room_join, 1},
     {"ROOM_LEAVE", room_leave, 1},
     {"ROOM_PUBLISH", room_publish, 1},
-    {"ITEM_LIST", item_list, 1},
     {"ITEM_CREATE", item_create, 1},
-    {"ITEM_UPDATE", item_update, 1},
     {"ITEM_DELETE", item_delete, 1},
-    {"ITEM_REORDER", item_reorder, 1},
     {"ITEM_SEARCH", item_search, 1},
     {"HISTORY_GET", history_get, 1},
     {"BID", bid, 1},
     {"BUY_NOW", buy_now, 1},
 };
 
-int app_init(long long server_starts) {
-    starts = server_starts;
-    auction_init();
+int app_init(void) {
     return sodium_init() < 0 ? -1 : 0;
 }
 
@@ -170,7 +165,6 @@ static json_object *pong(json_object *id, json_object *payload) {
     json_object *data = json_object_new_object();
     json_set_str(data, "message", "PONG");
     json_object_object_add(data, "echo", json_object_get(payload));
-    json_set_int(data, "server_start_count", starts);
     return protocol_success(id, data);
 }
 

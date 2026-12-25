@@ -6,7 +6,7 @@ import threading
 import time
 import unittest
 
-from integration import ROOT
+from integration import ROOT, exact, frame
 from test_phase2 import PASSWORD, AuctionFixture
 
 sys.path.insert(0, str(ROOT))
@@ -42,13 +42,26 @@ class BridgeTests(AuctionFixture):
         rc, joined = guest.receive(3000)  # nobody called request: event read while idle
         self.assertEqual(rc, 1)
         self.assertEqual((joined["event"], joined["username"]), ("MEMBER_JOINED", "other"))
-        self.assertGreater(joined["version"], snapshot["room"]["version"])
         other.ok("ROOM_LEAVE")
         events = []
         reply = guest.request("PING", {"text": "Đấu giá 🔨"}, events.append)
         self.assertEqual(reply["data"]["echo"]["text"], "Đấu giá 🔨")
         self.assertEqual([e["event"] for e in events], ["MEMBER_LEFT"])
         self.assertEqual(guest.receive(0), (0, None))
+
+    def test_bad_bytes_stored_on_the_server_do_not_crash_the_client(self):
+        owner = self.peer("owner")
+        # json-c chỉ bắt một phần UTF-8 sai: "\xc0\xaf" (viết dài hơn cần thiết) lọt qua server.
+        owner.sock.sendall(frame(b'{"type":"ROOM_CREATE","request_id":"raw",'
+                                 b'"payload":{"name":"A\xc0\xafB","description":""}}'))
+        length = int.from_bytes(exact(owner.sock, 4), "big")
+        self.assertIn(b'"ok":true', exact(owner.sock, length))  # đọc thô: phản hồi chứa byte sai
+        owner.ok("LOGOUT")  # phòng nháp chỉ chủ phòng thấy: đăng nhập lại cùng tài khoản qua thư viện C
+        reader = Connection("127.0.0.1", self.server.port)
+        self.addCleanup(reader.close)
+        self.assertTrue(reader.request("LOGIN", {"username": "owner", "password": PASSWORD})["ok"])
+        rooms = reader.request("ROOM_LIST", {})["data"]["rooms"]
+        self.assertEqual(rooms[0]["name"], "A\ufffd\ufffdB")
 
     def test_business_error_keeps_connection(self):
         guest = self.connection("guest")

@@ -112,3 +112,4 @@ class QueryTests(AuctionFixture):
         last = client.ok("HISTORY_GET", item_id=item, offset=first["next_offset"])
         self.assertEqual(last["bids"][0]["amount_vnd"], 110000)
         self.assertIsNone(last["next_offset"])
+

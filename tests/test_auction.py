@@ -3,7 +3,6 @@ import concurrent.futures
 import contextlib
 from pathlib import Path
 import sqlite3
-import subprocess
 import tempfile
 import time
 
@@ -52,7 +51,7 @@ class AuctionTests(AuctionFixture):
         self.assertLessEqual(warning["deadline_ms"] - warning["server_time_ms"], 30000)
         time.sleep(0.4)
         self.denied(a, "BID", "BID_TOO_LOW", item_id=first, amount_vnd=119999)
-        self.assertEqual(a.ok("ROOM_SNAPSHOT", room_id=room)["items"][0]["deadline_ms"], start["deadline_ms"])
+        self.assertEqual(a.ok("ROOM_DETAIL", room_id=room)["items"][0]["deadline_ms"], start["deadline_ms"])
         bid = b.ok("BID", item_id=first, amount_vnd=120000)
         self.assertTrue(bid["extended"])
         self.assertEqual(bid["deadline_ms"] - bid["server_time_ms"], 30000)
@@ -99,13 +98,13 @@ class AuctionTests(AuctionFixture):
         bought = b.ok("BUY_NOW", item_id=second, amount_vnd=1)
         self.assertEqual(bought["final_price_vnd"], 500000)
         self.assertEqual(bought["finish_method"], "BUY_NOW")
-        items = a.ok("ITEM_LIST", room_id=room)["items"]
+        items = a.ok("ROOM_DETAIL", room_id=room)["items"]
         self.assertEqual([i["status"] for i in items], ["LIVE", "SOLD", "QUEUED"])
         self.denied(a, "BUY_NOW", "ITEM_FINISHED", item_id=second)
         with concurrent.futures.ThreadPoolExecutor(2) as pool:
             replies = list(pool.map(lambda p: p.call("BUY_NOW", item_id=first), [a, b]))
         self.assertEqual(sum(r["ok"] for r in replies), 1)
-        self.assertEqual(a.ok("ITEM_LIST", room_id=room)["items"][2]["status"], "LIVE")
+        self.assertEqual(a.ok("ROOM_DETAIL", room_id=room)["items"][2]["status"], "LIVE")
         b.ok("BID", item_id=third, amount_vnd=500000)
         self.denied(a, "BUY_NOW", "BUY_NOW_UNAVAILABLE", item_id=third)
         with self.db() as db:
@@ -152,7 +151,7 @@ class AuctionTests(AuctionFixture):
         self.event(guest, "ITEM_STARTED")
         self.event(guest, "TIME_WARNING")
         with self.db() as db:
-            db.executescript("CREATE TRIGGER reject_bid BEFORE UPDATE OF version ON rooms "
+            db.executescript("CREATE TRIGGER reject_bid BEFORE UPDATE OF status ON rooms "
                              "WHEN EXISTS(SELECT 1 FROM bids) BEGIN SELECT RAISE(ABORT,'stop'); END;")
             self.denied(guest, "BID", "DATABASE_ERROR", item_id=item, amount_vnd=110000)
             self.assertEqual(db.execute("SELECT COUNT(*) FROM bids").fetchone()[0], 0)
@@ -166,7 +165,7 @@ class AuctionTests(AuctionFixture):
         live = peer.ok("ROOM_JOIN", room_id=room)["items"][0]
         self.assertEqual(live["deadline_ms"], bid["deadline_ms"])
         self.assertEqual(live["current_price_vnd"], 110000)
-        self.assertEqual(peer.ok("ITEM_LIST", room_id=other)["items"][0]["status"], "LIVE")
+        self.assertEqual(peer.ok("ROOM_DETAIL", room_id=other)["items"][0]["status"], "LIVE")
         self.server.close()
         with self.db() as db:
             db.execute("UPDATE items SET deadline_ms=1 WHERE status='LIVE'")
@@ -179,7 +178,7 @@ class AuctionTests(AuctionFixture):
             result = peer.ok("ROOM_JOIN", room_id=room)["items"][0]
             self.assertEqual(result["winner_user_id"], bid["leader_user_id"])
             self.denied(peer, "BUY_NOW", "ITEM_FINISHED", item_id=item)
-            empty = peer.ok("ITEM_LIST", room_id=other)["items"][0]
+            empty = peer.ok("ROOM_DETAIL", room_id=other)["items"][0]
             self.assertEqual((empty["id"], empty["status"], empty["winner_user_id"]), (another, "UNSOLD", None))
             if restart == 0:
                 finished = result["finished_at_ms"]
@@ -187,34 +186,3 @@ class AuctionTests(AuctionFixture):
             else:
                 self.assertEqual(result["finished_at_ms"], finished)
 
-    def test_v2_catalog_upgrades_and_opens_without_owner(self):
-        with tempfile.TemporaryDirectory() as folder:
-            with contextlib.closing(sqlite3.connect(Path(folder) / "test.db")) as db:
-                db.executescript("""
-                    PRAGMA user_version=2;
-                    CREATE TABLE users(id INTEGER PRIMARY KEY,username TEXT UNIQUE,password_hash TEXT);
-                    CREATE TABLE rooms(id INTEGER PRIMARY KEY,owner_user_id INTEGER,name TEXT,
-                        description TEXT,status TEXT,version INTEGER,published_at INTEGER);
-                    CREATE TABLE items(id INTEGER PRIMARY KEY,room_id INTEGER,title TEXT,description TEXT,
-                        starting_price_vnd INTEGER,buy_now_price_vnd INTEGER,planned_start_at INTEGER,
-                        duration_sec INTEGER,queue_position INTEGER,status TEXT);
-                    INSERT INTO users VALUES(7,'oldowner','unused');
-                    INSERT INTO rooms VALUES(9,7,'demo','','PUBLISHED',3,100);
-                    INSERT INTO items VALUES(42,9,'old item','',100000,500000,200,60,1,'QUEUED');
-                    INSERT INTO items VALUES(43,9,'later','',200000,600000,4000000000,60,2,'QUEUED');
-                """)
-            with contextlib.closing(Server(folder)) as server:
-                with contextlib.closing(Peer(server)) as visitor:
-                    visitor.register_login("visitor")
-                    snapshot = visitor.ok("ROOM_JOIN", room_id=9)
-                    self.assertEqual(snapshot["room"]["owner_user_id"], 7)
-                    first, second = snapshot["items"]
-                    self.assertEqual((first["id"], first["title"], first["status"]), (42, "old item", "LIVE"))
-                    self.assertEqual(first["deadline_ms"] - first["started_at_ms"], 60000)
-                    visitor.ok("BUY_NOW", item_id=42)
-                    later = visitor.ok("ITEM_LIST", room_id=9)["items"][1]
-                    self.assertEqual(later, second)
-                    self.assertEqual(later["status"], "QUEUED")
-            with contextlib.closing(sqlite3.connect(Path(folder) / "test.db")) as db:
-                self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 3)
-                self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
