@@ -8,13 +8,15 @@
 #define ITEM_COLUMNS \
     "i.id,i.room_id,i.title,i.description,i.starting_price_vnd,i.buy_now_price_vnd,i.planned_start_at," \
     "i.duration_sec,i.queue_position,i.status,i.started_at_ms,i.deadline_ms,i.current_price_vnd," \
-    "i.leader_user_id,i.winner_user_id,i.final_price_vnd,i.finish_method,i.finished_at_ms"
+    "i.leader_user_id,i.winner_user_id,i.final_price_vnd,i.finish_method,i.finished_at_ms," ITEM_NAMES
 
 /* ---- Hàm phụ ---- */
 
+#define ROOM_SELECT "SELECT id,owner_user_id,(SELECT username FROM users WHERE id=owner_user_id) " \
+                    "AS owner_username,name,description,status,version,published_at FROM rooms "
+
 static json_object *room_row(long long room_id) {
-    return db_one("SELECT id,owner_user_id,name,description,status,version,published_at "
-                  "FROM rooms WHERE id=?", "i", room_id);
+    return db_one(ROOM_SELECT "WHERE id=?", "i", room_id);
 }
 
 static json_object *items_of(long long room_id) {
@@ -114,8 +116,7 @@ const char *room_list(Session *s, json_object *in, json_object **out) {
     long long offset = json_has(in, "offset") ? arg_number(in, "offset", 0, 1000000) : 0;
     if (offset < 0) return "INVALID_REQUEST";
     json_object *rooms = db_rows(
-        "SELECT id,owner_user_id,name,description,status,version,published_at FROM rooms "
-        "WHERE owner_user_id=? OR status<>'DRAFT' ORDER BY id LIMIT ? OFFSET ?",
+        ROOM_SELECT "WHERE owner_user_id=? OR status<>'DRAFT' ORDER BY id LIMIT ? OFFSET ?",
         "iii", s->user_id, (long long)ROOMS_PER_PAGE, offset);
     if (!rooms) return "DATABASE_ERROR";
     int full = json_object_array_length(rooms) == ROOMS_PER_PAGE;

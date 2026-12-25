@@ -13,6 +13,10 @@
 #define CLIENT_MAX 64
 #define ITEM_MAX 30
 #define PRICE_MAX 1000000000000000LL
+/* Tên người dẫn đầu và người thắng gửi kèm vật phẩm (truy vấn đặt bí danh items là i). */
+#define ITEM_NAMES \
+    "(SELECT username FROM users WHERE id=i.leader_user_id) AS leader_username," \
+    "(SELECT username FROM users WHERE id=i.winner_user_id) AS winner_username"
 
 /* Trạng thái đăng nhập của một kết nối. */
 typedef struct {

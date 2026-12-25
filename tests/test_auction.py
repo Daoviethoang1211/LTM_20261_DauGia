@@ -114,6 +114,24 @@ class AuctionTests(AuctionFixture):
         self.assertIn(f"room_id={room} item_id={first} result=OK", log)
         self.assertIn("result=BID_TOO_LOW", log)
 
+    def test_replies_and_events_carry_usernames(self):
+        owner, a, b = self.peer("owner"), self.peer("first"), self.peer("second")
+        room, (first, second) = self.catalog(owner, [60, 60], delay=1)
+        self.assertEqual([r["owner_username"] for r in a.ok("ROOM_LIST")["rooms"]], ["owner"])
+        self.assertEqual(a.ok("ROOM_JOIN", room_id=room)["room"]["owner_username"], "owner")
+        self.event(a, "ITEM_STARTED")
+        b.ok("ROOM_JOIN", room_id=room)
+        self.event(a, "MEMBER_JOINED")
+        self.assertEqual(b.ok("BID", item_id=first, amount_vnd=110000)["leader_username"], "second")
+        self.assertEqual(self.event(a, "BID_ACCEPTED")["leader_username"], "second")
+        self.assertEqual(b.ok("BUY_NOW", item_id=second)["winner_username"], "second")
+        b.ok("LOGOUT")  # the names stay after the person has gone
+        items = a.ok("ROOM_DETAIL", room_id=room)["items"]
+        self.assertEqual([(i["leader_username"], i["winner_username"]) for i in items],
+                         [("second", None), (None, "second")])
+        found = a.ok("ITEM_SEARCH")["items"]
+        self.assertEqual(sorted(str(i["winner_username"]) for i in found), ["None", "second"])
+
     def test_queued_buy_and_cross_room(self):
         owner, guest = self.peer("owner"), self.peer("guest")
         room, item = self.room(owner)

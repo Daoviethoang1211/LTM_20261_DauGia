@@ -57,7 +57,7 @@ static json_object *commit_and_notify(long long room_id, long long item_id, cons
     json_object *event = db_one(
         "SELECT i.room_id,i.id AS item_id,i.title,i.status,i.started_at_ms,i.deadline_ms,"
         "i.current_price_vnd,i.leader_user_id,i.winner_user_id,i.final_price_vnd,i.finish_method,"
-        "i.finished_at_ms,r.version,r.status AS room_status FROM items i JOIN rooms r ON i.room_id=r.id "
+        "i.finished_at_ms,r.version,r.status AS room_status," ITEM_NAMES " FROM items i JOIN rooms r ON i.room_id=r.id "
         "WHERE i.id=?", "i", item_id);
     if (!event || db_run("COMMIT", "")) {
         json_object_put(event);
