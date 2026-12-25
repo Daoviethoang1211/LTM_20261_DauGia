@@ -13,7 +13,7 @@ from PyQt5.QtCore import Qt, QTimer
 from PyQt5.QtWidgets import (QGroupBox, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPushButton,
                              QVBoxLayout, QWidget)
 
-from gui.history import clock, fill, read_only_table, vnd
+from gui.history import CATALOG_COLUMNS, catalog_cells, clock, fill, read_only_table, vnd
 from gui.login import error_text
 
 MAX_VND = 10 ** 15
@@ -27,10 +27,13 @@ ERRORS = {
     "NOT_FOUND": "Không tìm thấy phòng hoặc vật phẩm.",
     "ALREADY_IN_ROOM": "Bạn đang ở phòng khác, hãy rời phòng đó trước.",
     "INVALID_REQUEST": "Yêu cầu không hợp lệ.",
+    "ROOM_LOCKED": "Phòng đã công bố, không sửa được nữa.",
+    "CATALOG_FULL": "Phòng đã đủ số vật phẩm tối đa.",
+    "INVALID_CATALOG": "Cần ít nhất một vật phẩm; giờ bắt đầu phải ở tương lai và không giảm theo thứ tự.",
 }
 # Item fields an auction event may change; everything else comes from the snapshot.
-ITEM_FIELDS = ("status", "started_at_ms", "deadline_ms", "current_price_vnd", "leader_user_id",
-               "winner_user_id", "final_price_vnd", "finish_method", "finished_at_ms")
+ITEM_FIELDS = ("status", "started_at_ms", "deadline_ms", "current_price_vnd", "leader_user_id", "leader_username",
+               "winner_user_id", "winner_username", "final_price_vnd", "finish_method", "finished_at_ms")
 ENDINGS = {"BUY_NOW": "Mua ngay", "TIMEOUT": "Hết giờ"}
 
 
@@ -72,8 +75,7 @@ class AuctionWidget(QWidget):
         self.amount = QLineEdit()
         self.bid_button = QPushButton("Đặt giá")
         self.buy_button = QPushButton("Mua ngay")
-        self.queued_table = read_only_table(["Vật phẩm", "Mô tả", "Giờ dự kiến", "Thời lượng",
-                                             "Giá khởi điểm", "Giá mua ngay"])
+        self.queued_table = read_only_table(CATALOG_COLUMNS, stretch=(0, 1))
         self.queued_buy_button = QPushButton("Mua ngay món đang chọn")
         self.done_table = read_only_table(["Vật phẩm", "Kết thúc", "Giá chốt", "Người thắng", "Thời điểm"])
         for table in (self.queued_table, self.done_table):
@@ -127,10 +129,8 @@ class AuctionWidget(QWidget):
         self.user_id = None
         self._items = {}
         self._queued = []  # items shown in queued_table, same order as its rows
-        self._names = {}  # user_id -> username, kept after a member leaves so results stay readable
         self._ends = {}  # live item_id -> time.monotonic() at which its countdown reaches zero
         self._order = None  # (token, command) of the BID or BUY_NOW waiting for its reply
-        self._snapshot_token = None
         self.timer.stop()
         for widget in (self.amount, self.notice, self.status):
             widget.clear()
@@ -139,12 +139,8 @@ class AuctionWidget(QWidget):
     def show_room(self, snapshot, user_id):
         self.reset()
         self.user_id = user_id
-        self._load(snapshot)
-
-    def _load(self, snapshot):
         self.room = snapshot["room"]
         self._items = {item["id"]: item for item in snapshot["items"]}
-        self._names.update({m["user_id"]: m["username"] for m in snapshot["members"]})
         self._ends = {}
         for item in self._items.values():
             self._start_clock(item, snapshot["server_time_ms"])
@@ -157,35 +153,18 @@ class AuctionWidget(QWidget):
         else:
             self._ends.pop(item["id"], None)
 
-    def _resync(self):
-        if self._snapshot_token is None:
-            self._snapshot_token = self.network.request("ROOM_SNAPSHOT", {"room_id": self.room["id"]})
-
     def _on_event(self, message):
         if not self.room or message.get("room_id") != self.room["id"]:
             return
-        version = message.get("version")
-        if version is None:
-            self._resync()
-            return
-        if version <= self.room["version"]:
-            return  # old or already applied
-        missed = version > self.room["version"] + 1
-        self.room["version"] = version
+        # One TCP connection delivers events in order, so they are applied as they arrive.
         kind = message.get("event")
-        if kind in ("MEMBER_JOINED", "MEMBER_LEFT"):
-            self._names[message["user_id"]] = message["username"]
-        elif message.get("item_id") in self._items:
+        if message.get("item_id") in self._items:
             item = self._items[message["item_id"]]
             item.update({key: message[key] for key in ITEM_FIELDS if key in message})
             self.room["status"] = message.get("room_status", self.room["status"])
             if "server_time_ms" in message:
                 self._start_clock(item, message["server_time_ms"])
             self._announce(kind, item, message)
-        else:
-            missed = True
-        if missed:
-            self._resync()
         self._render()
 
     def _announce(self, kind, item, message):
@@ -197,11 +176,11 @@ class AuctionWidget(QWidget):
         elif kind == "TIME_WARNING":
             text = f"Cảnh báo: «{title}» còn không quá 30 giây."
         elif kind == "BID_ACCEPTED":
-            text = f"{self._name(item['leader_user_id'])} đặt {vnd(item['current_price_vnd'])} cho «{title}»."
+            text = f"{self._name(item, 'leader')} đặt {vnd(item['current_price_vnd'])} cho «{title}»."
             if message.get("extended"):
                 text += " Đồng hồ đặt lại 30 giây."
         elif kind == "ITEM_FINISHED" and item["status"] == "SOLD":
-            text = (f"«{title}»: {self._name(item['winner_user_id'])} thắng với "
+            text = (f"«{title}»: {self._name(item, 'winner')} thắng với "
                     f"{vnd(item['final_price_vnd'])} ({ending(item).lower()}).")
         elif kind == "ITEM_FINISHED":
             text = f"«{title}»: không bán được."
@@ -222,12 +201,12 @@ class AuctionWidget(QWidget):
         rows = self.queued_table.selectionModel().selectedRows()
         return self._queued[rows[0].row()] if rows and rows[0].row() < len(self._queued) else None
 
-    def _name(self, user_id):
+    def _name(self, item, role):
+        """role là "leader" (người dẫn đầu) hoặc "winner" (người thắng)."""
+        user_id = item[f"{role}_user_id"]
         if user_id is None:
             return "—"
-        if user_id == self.user_id:
-            return "Bạn"
-        return self._names.get(user_id, f"Người dùng #{user_id}")
+        return "Bạn" if user_id == self.user_id else item[f"{role}_username"]
 
     def _remaining(self, item):
         end = self._ends.get(item["id"])
@@ -237,14 +216,12 @@ class AuctionWidget(QWidget):
         selected = self._selected()
         self._queued = self._ordered("QUEUED")
         self.queued_table.clearSelection()
-        fill(self.queued_table, [(i["title"], i["description"], clock(i["planned_start_at"] * 1000),
-                                  f"{i['duration_sec']} giây", vnd(i["starting_price_vnd"]),
-                                  vnd(i["buy_now_price_vnd"])) for i in self._queued])
+        fill(self.queued_table, [catalog_cells(i) for i in self._queued])
         for row, item in enumerate(self._queued):
             if selected and item["id"] == selected["id"]:
                 self.queued_table.selectRow(row)
         fill(self.done_table, [(i["title"], ending(i), vnd(i["final_price_vnd"]),
-                                self._name(i["winner_user_id"]),
+                                self._name(i, "winner"),
                                 clock(i["finished_at_ms"]) if i["finished_at_ms"] else "—")
                                for i in self._ordered("SOLD", "UNSOLD")])
         self.room_title.setText(f"{self.room['name']} · ID {self.room['id']}" if self.room else "")
@@ -280,7 +257,7 @@ class AuctionWidget(QWidget):
         self.live_title.setText(item["title"] if item else self._waiting_text())
         self.description.setText(item["description"] if item else "")
         self.price_label.setText(f"Giá hiện tại: {vnd(price_of(item))}" if item else "")
-        self.leader_label.setText(f"Người dẫn: {self._name(item['leader_user_id'])}  ·  Mua ngay: "
+        self.leader_label.setText(f"Người dẫn: {self._name(item, 'leader')}  ·  Mua ngay: "
                                   f"{vnd(item['buy_now_price_vnd'])}" if item else "")
         if not item:
             self.clock_label.setText("")
@@ -292,7 +269,11 @@ class AuctionWidget(QWidget):
         color = "color: #c62828; " if remaining <= 30 else ""
         self.clock_label.setStyleSheet(color + "font-size: 22px")
         can_bid = bool(item and remaining and self._can_order())
-        self.amount.setPlaceholderText(f"Tối thiểu {vnd(price_of(item) + 10000)}" if item else "")
+        hint = ""
+        if item:
+            owner = self.room["owner_user_id"] == self.user_id
+            hint = "Chủ phòng không được đặt giá" if owner else f"Tối thiểu {vnd(price_of(item) + 10000)}"
+        self.amount.setPlaceholderText(hint)
         self.amount.setEnabled(can_bid)
         self.bid_button.setEnabled(can_bid)
         self.buy_button.setEnabled(self._can_order() and self._buyable(item))
@@ -333,13 +314,7 @@ class AuctionWidget(QWidget):
             self.status.setText("Không mua ngay được món này nữa.")
 
     def _on_reply(self, token, command, response):
-        if token == self._snapshot_token:
-            self._snapshot_token = None
-            if not response["ok"]:
-                self.status.setText(room_error(response))
-            elif response["data"]["room"]["version"] >= self.room["version"]:
-                self._load(response["data"])
-        elif self._order and token == self._order[0]:
+        if self._order and token == self._order[0]:
             self._order = None
             if not response["ok"]:
                 self.status.setText(room_error(response))

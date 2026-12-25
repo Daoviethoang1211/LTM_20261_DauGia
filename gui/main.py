@@ -2,8 +2,8 @@
 
     python3 -m gui.main [HOST] [PORT]
 
-Mọi màn dùng chung một Network. Màn danh sách phòng chỉ cần gọi MainWindow.show_room(response["data"])
-sau khi ROOM_JOIN thành công, không gửi lệnh vào phòng lần nữa.
+Mọi màn dùng chung một Network. Danh sách phòng và tìm kiếm phát join_requested; MainWindow gửi ROOM_JOIN
+rồi mở phòng nháp của mình (DraftWidget) hoặc màn đấu giá (AuctionWidget).
 """
 import sys
 
@@ -11,9 +11,11 @@ from PyQt5.QtWidgets import (QApplication, QHBoxLayout, QLabel, QLineEdit, QPush
                              QStackedWidget, QTabWidget, QVBoxLayout, QWidget)
 
 from gui.auction import AuctionWidget, room_error
+from gui.draft import DraftWidget
 from gui.history import HistoryWidget
 from gui.login import LoginWidget, PasswordChangeWidget
 from gui.network import Network
+from gui.rooms import RoomsWidget, SearchWidget
 
 TITLE = "Đấu giá trực tuyến"
 
@@ -40,6 +42,9 @@ class MainWindow(QWidget):
         self.history = HistoryWidget(network)
         self.password = PasswordChangeWidget(network)
         self.auction = AuctionWidget(network)
+        self.rooms = RoomsWidget(network)
+        self.search = SearchWidget(network)
+        self.draft = DraftWidget(network)
 
         self.room_id = QLineEdit()
         self.room_id.setPlaceholderText("ID phòng")
@@ -50,24 +55,28 @@ class MainWindow(QWidget):
         row.addWidget(self.room_id)
         row.addWidget(self.join_button)
         join_layout = QVBoxLayout(self.join_view)
+        join_layout.addWidget(self.rooms)
         join_layout.addLayout(row)
         join_layout.addWidget(self.join_status)
-        join_layout.addStretch()
 
         self.leave_button = QPushButton("Rời phòng")
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setWidget(self.auction)
+        self.auction_view = QScrollArea()
+        self.auction_view.setWidgetResizable(True)
+        self.auction_view.setWidget(self.auction)
+        self.room_content = QStackedWidget()
+        self.room_content.addWidget(self.auction_view)
+        self.room_content.addWidget(self.draft)
         self.room_view = QWidget()
         room_layout = QVBoxLayout(self.room_view)
         room_layout.addWidget(self.leave_button)
-        room_layout.addWidget(scroll)
+        room_layout.addWidget(self.room_content)
 
         self.room_pages = QStackedWidget()
         self.room_pages.addWidget(self.join_view)
         self.room_pages.addWidget(self.room_view)
         self.tabs = QTabWidget()
         self.tabs.addTab(self.room_pages, "Phòng")
+        self.tabs.addTab(self.search, "Tìm kiếm")
         self.tabs.addTab(self.history, "Lịch sử")
         self.tabs.addTab(self.password, "Đổi mật khẩu")
         self.pages = QStackedWidget()
@@ -78,6 +87,9 @@ class MainWindow(QWidget):
         layout.addWidget(self.pages)
 
         self.login.logged_in.connect(self._logged_in)
+        self.rooms.join_requested.connect(self._join_room)
+        self.search.join_requested.connect(self._join_room)
+        self.draft.published.connect(self.show_room)
         self.join_button.clicked.connect(self._join)
         self.room_id.returnPressed.connect(self._join)
         self.leave_button.clicked.connect(self._leave)
@@ -90,15 +102,24 @@ class MainWindow(QWidget):
         self.clear_session()
 
     def show_room(self, snapshot):
-        """snapshot = data của một ROOM_JOIN thành công (room, items, members, server_time_ms)."""
-        self.auction.show_room(snapshot, self.user_id)
+        """snapshot = data của ROOM_JOIN hoặc ROOM_PUBLISH (room, items, members, server_time_ms)."""
+        room = snapshot["room"]
+        if room["status"] == "DRAFT" and room["owner_user_id"] == self.user_id:
+            self.auction.reset()
+            self.draft.show_room(snapshot)
+            self.room_content.setCurrentWidget(self.draft)
+        else:
+            self.draft.reset()
+            self.auction.show_room(snapshot, self.user_id)
+            self.room_content.setCurrentWidget(self.auction_view)
         self.room_pages.setCurrentWidget(self.room_view)
 
     def clear_session(self):
         """Dùng chung cho đăng xuất và mất kết nối: không để lại gì của tài khoản cũ."""
         self.user_id = None
         self._join_token = self._leave_token = self._logout_token = None
-        for screen in (self.login, self.history, self.password, self.auction):
+        for screen in (self.login, self.history, self.password, self.auction, self.rooms, self.search,
+                       self.draft):
             screen.reset()
         self.room_id.clear()
         self.join_status.clear()
@@ -118,10 +139,16 @@ class MainWindow(QWidget):
         self.tabs.setCurrentIndex(0)
         self.pages.setCurrentWidget(self.tabs)
         self.history.refresh()
+        self.rooms.user_id = user_id
+        self.rooms.load()
 
     def _tab_changed(self, _index):
         if self.user_id is not None and self.tabs.currentWidget() is self.history:
             self.history.refresh()
+
+    def _join_room(self, room_id):
+        self.room_id.setText(str(room_id))
+        self._join()
 
     def _join(self):
         if not self.join_button.isEnabled():
@@ -150,14 +177,19 @@ class MainWindow(QWidget):
             if response["ok"]:
                 self.join_status.clear()
                 self.show_room(response["data"])
+                self.tabs.setCurrentWidget(self.room_pages)
             else:
                 self.join_status.setText(room_error(response))
+                if self.tabs.currentWidget() is self.search:
+                    self.search.status.setText(room_error(response))
         elif token == self._leave_token:
             self._leave_token = None
             self.leave_button.setEnabled(True)
             if response["ok"]:
                 self.auction.reset()
+                self.draft.reset()
                 self.room_pages.setCurrentWidget(self.join_view)
+                self.rooms.load()
             else:
                 self.auction.status.setText(room_error(response))
         elif token == self._logout_token:
@@ -174,7 +206,10 @@ class MainWindow(QWidget):
         self.login.status.clear()
 
     def _on_disconnected(self, reason):
+        # Màn đổi mật khẩu đã ghi lý do, kèm cảnh báo nếu đang chờ đổi; giữ lại trước khi clear_session xóa.
+        message = self.password.status.text()
         self.clear_session()
+        self.login.status.setText(message)
         self.connection.setText("Mất kết nối")
         self.reconnect_button.setEnabled(True)
 
@@ -196,7 +231,7 @@ def main():
     network = Network()
     window = MainWindow(network, host, port)
     network.connect_to(host, port)
-    window.resize(820, 720)
+    window.resize(1000, 720)
     window.show()
     sys.exit(app.exec_())
 

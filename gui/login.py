@@ -31,6 +31,7 @@ class LoginWidget(QWidget):
         self.login_button = QPushButton("Đăng nhập")
         self.register_button = QPushButton("Đăng ký")
         self.status = QLabel()
+        self.status.setWordWrap(True)
         buttons = QHBoxLayout()
         buttons.addWidget(self.login_button)
         buttons.addWidget(self.register_button)

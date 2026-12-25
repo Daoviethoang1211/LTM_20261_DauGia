@@ -33,10 +33,15 @@ def library():
     return _lib
 
 
+def _json(raw):
+    # Server không chặn được mọi byte UTF-8 sai; thay bằng ký tự U+FFFD thay vì làm sập client.
+    return json.loads(raw.decode(errors="replace"))
+
+
 def _take(pointer):
     """Copy a C string returned by the C library into Python, then free the C copy."""
     try:
-        return json.loads(ctypes.string_at(pointer).decode())
+        return _json(ctypes.string_at(pointer))
     finally:
         library().client_free_text(pointer)
 
@@ -54,7 +59,7 @@ class Connection:
     def request(self, command, payload, on_event=None):
         """Return the response dict, or None if the connection is lost (result of the command unknown)."""
         # The callback object must stay alive while C may call it: here, only during client_request_text.
-        callback = EVENT(lambda raw, _: on_event(json.loads(raw.decode()))) if on_event else EVENT()
+        callback = EVENT(lambda raw, _: on_event(_json(raw))) if on_event else EVENT()
         pointer = self._lib.client_request_text(self._handle, command.encode(),
                                            json.dumps(payload, ensure_ascii=False).encode(), callback, None)
         return _take(pointer) if pointer else None

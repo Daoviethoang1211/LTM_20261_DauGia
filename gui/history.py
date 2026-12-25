@@ -3,9 +3,10 @@
 Server chỉ dùng tài khoản của phiên TCP, màn này không gửi user_id. Gọi refresh() sau khi đăng nhập.
 """
 from datetime import datetime
+from html import escape
 
 from PyQt5.QtCore import Qt
-from PyQt5.QtWidgets import (QAbstractItemView, QHBoxLayout, QLabel, QPushButton, QTableWidget,
+from PyQt5.QtWidgets import (QAbstractItemView, QHBoxLayout, QHeaderView, QLabel, QPushButton, QTableWidget,
                              QTableWidgetItem, QVBoxLayout, QWidget)
 
 from gui.login import error_text
@@ -22,19 +23,33 @@ def clock(ms):
     return datetime.fromtimestamp(ms / 1000).strftime("%d/%m/%Y %H:%M:%S")
 
 
+CATALOG_COLUMNS = ["Vật phẩm", "Mô tả", "Giờ dự kiến", "Thời lượng", "Giá khởi điểm", "Giá mua ngay"]
+
+
+def catalog_cells(item):
+    """Một dòng danh mục, dùng chung cho phòng nháp, hàng đợi và màn xem trước."""
+    return (item["title"], item["description"], clock(item["planned_start_at"] * 1000),
+            f"{item['duration_sec']} giây", vnd(item["starting_price_vnd"]), vnd(item["buy_now_price_vnd"]))
+
+
 def summary_text(summary):
     return (f"Đã tham gia {summary['total']} món: {summary['live']} đang đấu, {summary['won']} thắng, "
             f"{summary['lost']} thua, {summary['bought']} mua ngay, {summary['viewed']} chỉ xem. "
             f"Tổng {summary['bids']} lượt đặt giá hợp lệ.")
 
 
-def read_only_table(columns):
+def read_only_table(columns, stretch=(0,)):
+    """Cột trong stretch (tên, mô tả) chia chỗ còn lại và tự rút gọn; cột khác rộng đúng bằng nội dung."""
     table = QTableWidget(0, len(columns))
     table.setHorizontalHeaderLabels(columns)
     table.setEditTriggers(QAbstractItemView.NoEditTriggers)
     table.setSelectionBehavior(QAbstractItemView.SelectRows)
     table.setSelectionMode(QAbstractItemView.SingleSelection)
-    table.horizontalHeader().setStretchLastSection(True)
+    header = table.horizontalHeader()
+    header.setSectionResizeMode(QHeaderView.ResizeToContents)
+    header.setMinimumSectionSize(90)
+    for column in stretch:
+        header.setSectionResizeMode(column, QHeaderView.Stretch)
     return table
 
 
@@ -42,8 +57,10 @@ def fill(table, rows):
     table.setRowCount(len(rows))
     for r, row in enumerate(rows):
         for c, value in enumerate(row):
-            table.setItem(r, c, QTableWidgetItem(str(value)))
-    table.resizeColumnsToContents()
+            cell = QTableWidgetItem(str(value))
+            # Rê chuột để đọc chữ bị cắt. Escape vì tên do người khác đặt, Qt đọc tooltip như HTML.
+            cell.setToolTip(f"<qt>{escape(str(value))}</qt>")
+            table.setItem(r, c, cell)
 
 
 class HistoryWidget(QWidget):
@@ -60,7 +77,7 @@ class HistoryWidget(QWidget):
         self._item, self._title = None, ""
         self._online = network.is_running()
         self.summary = QLabel("Chưa tải.")
-        self.table = read_only_table(COLUMNS)
+        self.table = read_only_table(COLUMNS, stretch=(0, 1))
         self.refresh_button = QPushButton("Tải lại")
         self.previous = QPushButton("Trang trước")
         self.following = QPushButton("Trang sau")
