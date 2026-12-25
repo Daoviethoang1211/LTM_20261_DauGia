@@ -216,14 +216,6 @@ class NetworkTests(unittest.TestCase):
             sock.settimeout(12)
             self.assertEqual(sock.recv(1), b"")
 
-    def test_c_client(self):
-        result = subprocess.run(
-            [str(ROOT / "build/client"), "127.0.0.1", str(self.server.port),
-             json.dumps(ping("c-client", text="Tiếng Việt"), ensure_ascii=False)],
-            check=True, capture_output=True, text=True, timeout=5)
-        self.assertEqual(json.loads(result.stdout)["request_id"], "c-client")
-
-
 class StorageTests(unittest.TestCase):
     def test_restart_and_crash_preserve_committed_data(self):
         with tempfile.TemporaryDirectory(prefix="ltm-storage-") as directory:

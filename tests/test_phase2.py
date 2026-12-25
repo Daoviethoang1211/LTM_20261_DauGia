@@ -1,16 +1,9 @@
 import contextlib
-import json
-import os
 from pathlib import Path
 import socket
-import selectors
-import signal
 import sqlite3
-import subprocess
 import tempfile
 import time
-import pty
-import termios
 import unittest
 from integration import Server, frame, response, ROOT
 
@@ -252,20 +245,6 @@ class Phase2Tests(AuctionFixture):
         self.denied(fresh, "ROOM_LIST", "AUTH_REQUIRED")
         self.assertEqual(fresh.ok("PING")["message"], "PONG")
 
-    def test_menu_complete_organizer_flow_without_json(self):
-        planned = time.strftime("%Y-%m-%d %H:%M", time.localtime(time.time() + 86400))
-        commands = ["1", "menu_owner", PASSWORD, "2", "menu_owner", PASSWORD,
-                    "3", "Phòng menu", "Mô tả demo", "8", "Vật phẩm menu", "Mô tả",
-                    "100000", "500000", planned, "60", "14", "1", "12", "6", "1",
-                    "7", "1", "0"]
-        result = subprocess.run([str(ROOT / "build/client"), "127.0.0.1", str(self.server.port)],
-                                input="\n".join(commands) + "\n", text=True, capture_output=True, timeout=15)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertNotIn("Thất bại:", result.stdout)
-        self.assertIn("PUBLISHED", result.stdout)
-        self.assertIn("Vật phẩm menu", result.stdout)
-        self.assertNotIn(PASSWORD, result.stdout)
-
     def test_item_and_version_change_roll_back_together(self):
         owner = self.peer("owner")
         room_id, _ = self.room(owner, publish=False)
@@ -284,63 +263,6 @@ class Phase2Tests(AuctionFixture):
         self.denied(owner, "ITEM_CREATE", "CATALOG_FULL", room_id=room_id)
         snap = owner.ok("ROOM_PUBLISH", room_id=room_id)
         self.assertEqual(len(snap["items"]), 30)
-
-    def test_menu_receives_events_while_waiting_for_input(self):
-        owner, guest, other = self.peer("owner"), self.peer("guest"), self.peer("other")
-        room_id, _ = self.room(owner)
-        guest.ok("LOGOUT")
-        process = subprocess.Popen([str(ROOT / "build/client"), "127.0.0.1", str(self.server.port)],
-                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        output = bytearray()
-
-        def wait_for(marker):
-            deadline = time.monotonic() + 5
-            with selectors.DefaultSelector() as selector:
-                selector.register(process.stdout, selectors.EVENT_READ)
-                while marker not in output:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0 or not selector.select(remaining):
-                        self.fail(f"menu did not display {marker!r}: {output!r}")
-                    chunk = os.read(process.stdout.fileno(), 4096)
-                    self.assertTrue(chunk, output)
-                    output.extend(chunk)
-
-        try:
-            process.stdin.write(f"2\nguest\n{PASSWORD}\n6\n{room_id}\n".encode())
-            process.stdin.flush()
-            wait_for(f"tham gia phòng #{room_id}".encode())
-            other.ok("ROOM_JOIN", room_id=room_id)
-            wait_for(b"MEMBER_JOINED")
-            other.ok("LOGOUT")
-            wait_for(b"MEMBER_LEFT")
-            process.stdin.write(b"0\n"); process.stdin.flush()
-            self.assertEqual(process.wait(timeout=5), 0)
-        finally:
-            if process.poll() is None:
-                process.kill(); process.wait()
-            process.stdin.close(); process.stdout.close(); process.stderr.close()
-
-    def test_password_prompt_hides_input_and_restores_terminal_on_interrupt(self):
-        master, slave = pty.openpty()
-        process = subprocess.Popen([str(ROOT / "build/client"), "127.0.0.1", str(self.server.port)],
-                                   stdin=slave, stdout=slave, stderr=slave)
-        try:
-            os.write(master, b"1\nterminal_user\n")
-            output = bytearray()
-            with selectors.DefaultSelector() as selector:
-                selector.register(master, selectors.EVENT_READ)
-                while "Mật khẩu".encode() not in output:
-                    self.assertTrue(selector.select(5), output)
-                    output.extend(os.read(master, 4096))
-            self.assertFalse(termios.tcgetattr(slave)[3] & termios.ECHO)
-            process.send_signal(signal.SIGINT)
-            self.assertEqual(process.wait(timeout=5), 0)
-            self.assertTrue(termios.tcgetattr(slave)[3] & termios.ECHO)
-        finally:
-            if process.poll() is None:
-                process.kill(); process.wait()
-            os.close(master); os.close(slave)
-
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

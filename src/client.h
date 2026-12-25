@@ -1,5 +1,5 @@
 /* Thư viện client viết bằng C: socket, khung TCP, request_id.
- * Menu CLI (menu.c) và GUI PyQt5 (gui/bridge.py, qua ctypes) cùng dùng. */
+ * GUI PyQt5 (gui/bridge.py) gọi thư viện này qua ctypes. */
 #ifndef CLIENT_H
 #define CLIENT_H
 #include "protocol.h"

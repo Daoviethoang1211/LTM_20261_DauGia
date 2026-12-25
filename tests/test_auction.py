@@ -218,17 +218,3 @@ class AuctionTests(AuctionFixture):
             with contextlib.closing(sqlite3.connect(Path(folder) / "test.db")) as db:
                 self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 3)
                 self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
-
-    def test_menu_bid_and_buy(self):
-        owner, guest = self.peer("owner"), self.peer("guest")
-        guest.ok("LOGOUT")
-        room, (item,) = self.catalog(owner, [60])
-        owner.ok("ROOM_JOIN", room_id=room)
-        self.event(owner, "ITEM_STARTED")
-        commands = ["2", "guest", PASSWORD, "6", str(room), "15", str(item), "110000",
-                    "16", str(item), "y", "0"]
-        run = subprocess.run([str(ROOT / "build/client"), "127.0.0.1", str(self.server.port)],
-                             input="\n".join(commands) + "\n", text=True, capture_output=True, timeout=10)
-        self.assertEqual(run.returncode, 0, run.stderr)
-        for marker in ["15. Đặt giá", "BID_ACCEPTED", "110000 VND", "ITEM_FINISHED", "500000 VND", "Đã bán"]:
-            self.assertIn(marker, run.stdout)

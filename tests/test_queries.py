@@ -1,5 +1,4 @@
 """Phase 4 personal history and published catalog queries over TCP."""
-import subprocess
 import time
 
 from integration import ROOT, Server, response
@@ -113,18 +112,3 @@ class QueryTests(AuctionFixture):
         last = client.ok("HISTORY_GET", item_id=item, offset=first["next_offset"])
         self.assertEqual(last["bids"][0]["amount_vnd"], 110000)
         self.assertIsNone(last["next_offset"])
-
-    def test_menu_search_join_and_history(self):
-        owner, guest = self.peer("owner"), self.peer("guest")
-        guest.ok("LOGOUT")
-        room, item = self.room(owner)
-        start = time.strftime("%Y-%m-%d %H:%M:%S",time.localtime())
-        commands = ["2","guest",PASSWORD,"17","ĐẤU GIÁ",start,"","1","16",str(item),"y",
-                    "18","1","0"]
-        run = subprocess.run([str(ROOT/"build/client"),"127.0.0.1",str(self.server.port)],
-                             input="\n".join(commands)+"\n", text=True, capture_output=True, timeout=12)
-        self.assertEqual(run.returncode, 0, run.stderr)
-        for marker in ("[1] Phòng",f"tham gia phòng #{room}", "Đã tham gia: 1", "Mua ngay: 1",
-                       "Các lần bạn đặt giá", "Không có kết quả."):
-            self.assertIn(marker, run.stdout)
-        self.assertNotIn("Thất bại", run.stdout)
